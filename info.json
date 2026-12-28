@@ -1,0 +1,10 @@
+{
+    "author": ["YourName"],
+    "install_msg": "SimpleShop installed. Load it with `[p]load simpleshop`.",
+    "name": "SimpleShop",
+    "short": "Simple text-command shop hooked into Red's economy.",
+    "description": "A minimal guild-scoped shop cog using plain text commands and Red's core bank.",
+    "tags": ["economy", "shop"],
+    "requirements": [],
+    "min_bot_version": "3.5.0"
+}

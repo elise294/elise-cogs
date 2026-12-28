@@ -131,11 +131,11 @@ class Blackjack(commands.Cog):
                 f"**Blackjack ({ctx.author.display_name})** — Bet: **{bet}**\n"
                 f"Your hand: {format_hand(player_hand)} (**{player_total}**)\n"
                 f"Dealer shows: {format_hand(dealer_hand, hide_second=True)}\n"
-                f"Type {options} (30s timeout)."
+                f"Type {options} (60s timeout)."
             )
 
             try:
-                msg = await self.bot.wait_for("message", timeout=30.0, check=check)
+                msg = await self.bot.wait_for("message", timeout=60.0, check=check)
             except asyncio.TimeoutError:
                 await ctx.send(f"{ctx.author.mention} timed out and forfeited **{bet}**.")
                 return

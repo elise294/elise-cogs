@@ -1,0 +1,11 @@
+{
+    "author": ["YourName"],
+    "install_msg": "ActivityPay installed! Load it with `!load activitypay` and configure rewards with `!activityset`.",
+    "name": "ActivityPay",
+    "short": "Grant Red bank credits for chat activity with cooldowns.",
+    "description": "Awards configurable Red economy credits when members send messages in allowed channels, with anti-spam cooldowns and minimum message length.",
+    "requirements": [],
+    "tags": ["economy", "activity", "rewards", "currency"],
+    "min_bot_version": "3.5.0",
+    "end_user_data_statement": "This cog does not store persistent end-user data."
+}

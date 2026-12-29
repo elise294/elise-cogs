@@ -30,6 +30,12 @@ DEFAULT_EVENT_CHANCE = 1.0
 # Broker fee, as a percentage of trade value (default 1%).
 DEFAULT_FEE_PCT = 1.0
 
+# Inflation: extra upward drift added to every stock's price per tick, in
+# percent (0.02 = +0.02% per tick). It raises nominal prices and therefore the
+# nominal size of trades and fees, while cash balances stay the same — so
+# holding credits slowly loses purchasing power against the market.
+DEFAULT_INFLATION_PCT = 0.02
+
 SPARK = "▁▂▃▄▅▆▇█"
 
 # Seeded on first use per guild. Tune freely, or let admins add their own
@@ -55,9 +61,8 @@ DEFAULT_STOCKS: Dict[str, dict] = {
 #               "{name}" is replaced with the company's name.
 #   "drift_add" permanent change to the stock's per-tick drift.
 #   "vol_mult"  permanent multiplier on the stock's volatility.
-# Flavor events change the company itself, not just its share price — an
-# invention that works adds drift and volatility for good (or until the next
-# event), and a disaster can do the opposite.
+#   "weight"    relative likelihood when picking an event (default 1.0).
+#               Good natural events use a lower weight so they stay rare.
 EVENT_TEMPLATES = [
     # --- whole-market events -------------------------------------------------
     {"title": "Market crash", "scope": "all", "impact": (-0.30, -0.12)},
@@ -66,11 +71,10 @@ EVENT_TEMPLATES = [
     {"title": "Central bank cuts rates", "scope": "all", "impact": (0.06, 0.15)},
     # --- single-stock events -------------------------------------------------
     {"title": "Scandal", "scope": "one", "impact": (-0.45, -0.18)},
-                                                                              
-                                                                       
     {"title": "Takeover bid", "scope": "one", "impact": (0.15, 0.35)},
     {"title": "Factory outage", "scope": "one", "impact": (-0.25, -0.10)},
     {"title": "Buyback announced", "scope": "one", "impact": (0.05, 0.15)},
+    # --- inventions ----------------------------------------------------------
     {
         "title": "Company invents something big",
         "scope": "one",
@@ -122,6 +126,120 @@ EVENT_TEMPLATES = [
             "{name} invents a cloud service that's actually up!",
         ],
     },
+    # --- natural disasters ---------------------------------------------------
+    {
+        "title": "Earthquake",
+        "scope": "all",
+        "impact": (-0.25, -0.10),
+        "vol_mult": 1.10,
+    },
+    {
+        "title": "Hurricane season",
+        "scope": "all",
+        "impact": (-0.20, -0.08),
+        "flavor": [
+            "A hurricane tears through the region, shutting down supply chains!",
+            "A superstorm floods the ports for a week!",
+            "A hurricane parks itself over the industrial district!",
+        ],
+    },
+    {
+        "title": "Wildfire",
+        "scope": "one",
+        "impact": (-0.40, -0.15),
+        "drift_add": -0.0002,
+        "flavor": [
+            "{name}'s main warehouse burns down!",
+            "{name}'s flagship factory is reduced to ash!",
+            "{name}'s server farm is lost to the flames!",
+        ],
+    },
+    {
+        "title": "Flood",
+        "scope": "one",
+        "impact": (-0.30, -0.10),
+        "drift_add": -0.0002,
+        "flavor": [
+            "{name}'s logistics hub is underwater!",
+            "{name}'s headquarters floods from the basement up!",
+            "{name}'s warehouses are lost to a broken dam!",
+        ],
+    },
+    {
+        "title": "Volcanic eruption",
+        "scope": "one",
+        "impact": (-0.50, -0.20),
+        "drift_add": -0.0003,
+        "vol_mult": 1.20,
+        "flavor": [
+            "{name}'s main plant is buried under ash!",
+            "{name}'s boneheaded CEO built the factory next to an active volcano!",
+        ],
+    },
+    {
+        "title": "Drought",
+        "scope": "one",
+        "impact": (-0.18, -0.05),
+        "drift_add": -0.0002,
+        "flavor": [
+            "A long drought ruins {name}'s harvest!",
+            "{name}'s water supply dries up!",
+        ],
+    },
+    # --- rare natural good events --------------------------------------------
+    {
+        "title": "Bumper harvest",
+        "scope": "all",
+        "impact": (0.05, 0.15),
+        "weight": 0.4,
+    },
+    {
+        "title": "Mild winter",
+        "scope": "all",
+        "impact": (0.03, 0.10),
+        "weight": 0.4,
+    },
+    {
+        "title": "Resource discovery",
+        "scope": "one",
+        "impact": (0.25, 0.60),
+        "drift_add": 0.0004,
+        "vol_mult": 1.10,
+        "weight": 0.4,
+        "flavor": [
+            "A huge lithium deposit is found on {name}'s land!",
+            "A rare-earth vein is discovered under {name}'s parking lot!",
+            "Oil is struck beneath {name}'s headquarters!",
+            "{name} discovers a naturally perfect geothermal site!",
+        ],
+    },
+    {
+        "title": "Perfect growing season",
+        "scope": "one",
+        "impact": (0.08, 0.20),
+        "weight": 0.4,
+        "flavor": [
+            "Unseasonably perfect weather makes {name}'s crops thrive!",
+            "A warm, gentle season gives {name} a record year!",
+        ],
+    },
+    {
+        "title": "Natural harbour opens",
+        "scope": "one",
+        "impact": (0.10, 0.25),
+        "weight": 0.3,
+        "flavor": [
+            "A storm reshapes the coast, creating a natural harbour for {name}!",
+            "Erosion reveals a deep-water channel right next to {name}'s docks!",
+        ],
+    },
+    # --- macro ---------------------------------------------------------------
+    {
+        "title": "Inflation spike",
+        "scope": "all",
+        "impact": (-0.05, 0.05),
+        "weight": 0.5,
+    },
 ]
 
 
@@ -170,7 +288,6 @@ def seed_stocks() -> Dict[str, dict]:
         stocks[ticker] = {
             "name": d["name"],
             "price": price,
-                            
             "vol": float(d["vol"]),
             "drift": float(d["drift"]),
             "history": [price],
@@ -184,13 +301,16 @@ class StockMarket(commands.Cog):
     Each stock follows a pure geometric random walk (log-price moves by drift
     plus a normal shock). There is deliberately no mean reversion: a stock can
     compound upward for a long time or decay toward zero, and nothing pulls it
-    back. Rare events (crashes, rallies, scandals, and companies inventing
-    things they really shouldn't) occasionally hit one stock or the whole
-    market; invention events permanently change the company's drift and
+    back. A configurable inflation rate adds a small upward drift to every
+    stock every tick, so nominal prices (and the nominal credits needed to buy
+    them, and the percentage fees) creep upward while bank balances do not —
+    cash loses purchasing power relative to the market. Rare events (crashes,
+    rallies, scandals, natural disasters, and companies inventing things they
+    really shouldn't) occasionally hit one stock or the whole market; invention
+    and disaster events can permanently change a company's drift and
     volatility. Volatility and drift are never shown to users — they have to
     read the price history. Every trade pays a configurable broker fee that is
     removed from circulation. Movement is simulated lazily: whenever anyone
-                                                                         
     looks at the market, any ticks that elapsed since the last look are applied
     in one go, so no background task is needed and nothing runs while idle.
     """
@@ -204,6 +324,7 @@ class StockMarket(commands.Cog):
             last_tick=0,
             fee_pct=DEFAULT_FEE_PCT,
             event_chance=DEFAULT_EVENT_CHANCE,
+            inflation_pct=DEFAULT_INFLATION_PCT,
             events=[],
         )
         # holdings: {ticker: {"shares": int, "cost": int}}  (cost = credits paid)
@@ -219,7 +340,8 @@ class StockMarket(commands.Cog):
         """Apply one random rare event. Returns a record for the event log."""
         if not stocks:
             return None
-        tpl = random.choice(EVENT_TEMPLATES)
+        weights = [float(t.get("weight", 1.0)) for t in EVENT_TEMPLATES]
+        tpl = random.choices(EVENT_TEMPLATES, weights=weights, k=1)[0]
         impact = random.uniform(*tpl["impact"])
         if tpl["scope"] == "all":
             ticker = None
@@ -230,7 +352,7 @@ class StockMarket(commands.Cog):
 
         detail = None
         flavors = tpl.get("flavor")
-        if flavors and tpl["scope"] == "one":
+        if flavors:
             detail = random.choice(flavors).format(name=stocks[ticker]["name"])
 
         drift_add = float(tpl.get("drift_add", 0.0))
@@ -274,17 +396,18 @@ class StockMarket(commands.Cog):
         steps = min(steps, MAX_CATCHUP_TICKS)
 
         event_chance = float(data.get("event_chance", DEFAULT_EVENT_CHANCE)) / 100.0
+        inflation = float(data.get("inflation_pct", DEFAULT_INFLATION_PCT)) / 100.0
         events = list(data.get("events", []))
         events_changed = False
 
         for _ in range(steps):
             for s in stocks.values():
                 price = float(s["price"])
-                                                      
                 vol = float(s.get("vol", 0.03))
                 drift = float(s.get("drift", 0.0))
                 # Pure geometric random walk: no anchor, no mean reversion.
-                r = drift + vol * random.gauss(0.0, 1.0)
+                # Inflation adds a uniform upward drift to every stock.
+                r = drift + inflation + vol * random.gauss(0.0, 1.0)
                 r = max(-0.60, min(0.60, r))  # clamp single-step moves
                 s["price"] = max(MIN_PRICE, price * math.exp(r))
 
@@ -366,7 +489,6 @@ class StockMarket(commands.Cog):
             f"**{ticker} — {s['name']}**",
             f"Price: **{fmt_price(s['price'])}** credits",
             f"Change over last {len(hist)} ticks: **{fmt_delta(start, s['price'])}**",
-                                                          
             "",
             sparkline(hist) or "(no history yet)",
             f"{fmt_price(min(hist) if hist else s['price'])} — {fmt_price(max(hist) if hist else s['price'])}",
@@ -586,6 +708,22 @@ class StockMarket(commands.Cog):
             f"Rare events now have a **{chance_percent:g}%** chance per tick."
         )
 
+    @marketset.command(name="inflation")
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_inflation(self, ctx, percent_per_tick: float):
+        """Set inflation: extra upward price drift per tick, in percent (0 to disable)."""
+        if not (0.0 <= percent_per_tick <= 1.0):
+            return await ctx.send("Inflation must be between 0 and 1 percent per tick.")
+        async with self._lock:
+            # Advance the market under the old rate before changing it.
+            await self._sync(ctx.guild)
+            await self.config.guild(ctx.guild).inflation_pct.set(float(percent_per_tick))
+        await ctx.send(
+            f"Inflation set to **{percent_per_tick:g}%** per tick — every stock's price "
+            f"gets that much extra upward drift each step."
+        )
+
     @marketset.command(name="add")
     @commands.guild_only()
     @checks.admin_or_permissions(manage_guild=True)
@@ -613,7 +751,6 @@ class StockMarket(commands.Cog):
             stocks[ticker] = {
                 "name": name[:32],
                 "price": anchor,
-                                 
                 "vol": float(volatility),
                 "drift": 0.0,
                 "history": [anchor],

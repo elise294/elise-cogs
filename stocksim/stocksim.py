@@ -14,8 +14,9 @@ DEFAULT_TICK_SECONDS = 300
 # Keeps a bot that was offline for a week from producing absurd prices.
 MAX_CATCHUP_TICKS = 288
 
-# Prices never fall below this, so one share always costs at least 1 credit.
-MIN_PRICE = 1.0
+# Prices never fall to zero (keeps shares worth at least something, and stops
+# the log-return maths from blowing up). Stocks can still fall arbitrarily low.
+MIN_PRICE = 0.01
 
 # How much history each stock keeps (for the sparkline / chart command).
 HISTORY_LEN = 60
@@ -32,7 +33,10 @@ DEFAULT_FEE_PCT = 1.0
 SPARK = "▁▂▃▄▅▆▇█"
 
 # Seeded on first use per guild. Tune freely, or let admins add their own
-# with [p]marketset add.
+# with [p]marketset add. `drift` is the per-tick upward bias (0.0005 = +0.05%
+# per tick expected); there is no mean reversion, so a stock with positive
+# drift and lucky rolls can run a very long way up — and one with bad luck can
+# slide a long way down.
 DEFAULT_STOCKS: Dict[str, dict] = {
     "ACME": {"name": "Acme Anvils", "price": 120.0, "vol": 0.030, "drift": 0.0005},
     "GLTR": {"name": "Glittercorp", "price": 42.50, "vol": 0.045, "drift": 0.0002},
@@ -45,17 +49,79 @@ DEFAULT_STOCKS: Dict[str, dict] = {
 # Rare events. "scope": "all" hits every listed stock, "one" hits a random
 # single stock. "impact" is a range for the immediate price multiplier applied
 # on top of the normal random walk.
+#
+# Optional fields:
+#   "flavor"    list of strings; one is picked and shown as the event detail.
+#               "{name}" is replaced with the company's name.
+#   "drift_add" permanent change to the stock's per-tick drift.
+#   "vol_mult"  permanent multiplier on the stock's volatility.
+# Flavor events change the company itself, not just its share price — an
+# invention that works adds drift and volatility for good (or until the next
+# event), and a disaster can do the opposite.
 EVENT_TEMPLATES = [
+    # --- whole-market events -------------------------------------------------
     {"title": "Market crash", "scope": "all", "impact": (-0.30, -0.12)},
     {"title": "Broad rally", "scope": "all", "impact": (0.10, 0.25)},
     {"title": "Flash crash", "scope": "all", "impact": (-0.20, -0.08)},
     {"title": "Central bank cuts rates", "scope": "all", "impact": (0.06, 0.15)},
+    # --- single-stock events -------------------------------------------------
     {"title": "Scandal", "scope": "one", "impact": (-0.45, -0.18)},
-    {"title": "Breakthrough product", "scope": "one", "impact": (0.18, 0.45)},
-    {"title": "Short squeeze", "scope": "one", "impact": (0.25, 0.60)},
+                                                                              
+                                                                       
     {"title": "Takeover bid", "scope": "one", "impact": (0.15, 0.35)},
     {"title": "Factory outage", "scope": "one", "impact": (-0.25, -0.10)},
     {"title": "Buyback announced", "scope": "one", "impact": (0.05, 0.15)},
+    {
+        "title": "Company invents something big",
+        "scope": "one",
+        "impact": (0.30, 1.00),
+        "drift_add": 0.0006,
+        "vol_mult": 1.20,
+        "flavor": [
+            "{name} invents a perpetual motion machine!",
+            "{name} invents cold fusion!",
+            "{name} invents a self-sharpening anvil!",
+            "{name} invents a teleporting delivery van!",
+            "{name} invents a toaster that predicts the weather!",
+            "{name} invents a battery that runs on mondays!",
+            "{name} invents a cure for meetings!",
+            "{name} invents a font that makes you smarter!",
+            "{name} invents a potato that never rots!",
+            "{name} invents gravity control!",
+            "{name} invents a language model with a soul!",
+            "{name} invents cheese that stays at perfect temperature forever!",
+            "{name} invents an honest politician (prototype)!",
+        ],
+    },
+    {
+        "title": "Company invents something catastrophic",
+        "scope": "one",
+        "impact": (-0.50, -0.20),
+        "drift_add": -0.0004,
+        "vol_mult": 1.15,
+        "flavor": [
+            "{name} invents a machine that only destroys!",
+            "{name} invents a new colour nobody can look at!",
+            "{name} invents a sandwich that eats back!",
+            "{name} invents an alarm clock that can't be stopped!",
+            "{name} invents a cloud that rains indoors!",
+            "{name} invents a lock that opens for everyone!",
+            "{name} invents a perpetual motion machine that runs backwards!",
+        ],
+    },
+    {
+        "title": "Company invents something useful",
+        "scope": "one",
+        "impact": (0.10, 0.30),
+        "drift_add": 0.0003,
+        "flavor": [
+            "{name} patents a cheaper way to make anvils!",
+            "{name} invents a slightly better battery!",
+            "{name} invents a delivery drone that doesn't get stuck!",
+            "{name} invents a potato storage method that works!",
+            "{name} invents a cloud service that's actually up!",
+        ],
+    },
 ]
 
 
@@ -74,6 +140,8 @@ def sparkline(values: List[float]) -> str:
 
 
 def fmt_price(value: float) -> str:
+    if value < 1:
+        return f"{value:,.4f}"
     return f"{value:,.2f}"
 
 
@@ -102,7 +170,7 @@ def seed_stocks() -> Dict[str, dict]:
         stocks[ticker] = {
             "name": d["name"],
             "price": price,
-            "anchor": price,
+                            
             "vol": float(d["vol"]),
             "drift": float(d["drift"]),
             "history": [price],
@@ -113,13 +181,18 @@ def seed_stocks() -> Dict[str, dict]:
 class StockMarket(commands.Cog):
     """Simulated stock market paid for with Red's bank currency.
 
-    Prices move in a geometric-random-walk with a weak pull back toward each
-    stock's anchor price. Rare events (crashes, rallies, scandals, squeezes)
-    occasionally hit one stock or the whole market. Every trade pays a
-    configurable broker fee that is removed from circulation. Movement is
-    simulated lazily: whenever anyone looks at the market, any ticks that
-    elapsed since the last look are applied in one go, so no background task
-    is needed and nothing runs while idle.
+    Each stock follows a pure geometric random walk (log-price moves by drift
+    plus a normal shock). There is deliberately no mean reversion: a stock can
+    compound upward for a long time or decay toward zero, and nothing pulls it
+    back. Rare events (crashes, rallies, scandals, and companies inventing
+    things they really shouldn't) occasionally hit one stock or the whole
+    market; invention events permanently change the company's drift and
+    volatility. Volatility and drift are never shown to users — they have to
+    read the price history. Every trade pays a configurable broker fee that is
+    removed from circulation. Movement is simulated lazily: whenever anyone
+                                                                         
+    looks at the market, any ticks that elapsed since the last look are applied
+    in one go, so no background task is needed and nothing runs while idle.
     """
 
     def __init__(self, bot):
@@ -150,23 +223,33 @@ class StockMarket(commands.Cog):
         impact = random.uniform(*tpl["impact"])
         if tpl["scope"] == "all":
             ticker = None
-            targets = list(stocks.values())
+            targets = list(stocks.items())
         else:
             ticker = random.choice(list(stocks))
-            targets = [stocks[ticker]]
+            targets = [(ticker, stocks[ticker])]
 
-        for s in targets:
+        detail = None
+        flavors = tpl.get("flavor")
+        if flavors and tpl["scope"] == "one":
+            detail = random.choice(flavors).format(name=stocks[ticker]["name"])
+
+        drift_add = float(tpl.get("drift_add", 0.0))
+        vol_mult = float(tpl.get("vol_mult", 1.0))
+
+        for _, s in targets:
             s["price"] = max(MIN_PRICE, s["price"] * (1.0 + impact))
-            # Half of the shock moves the anchor too, so the event leaves a
-            # lasting dent rather than fully reverting via mean reversion.
-            anchor = float(s.get("anchor", s["price"]))
-            s["anchor"] = max(MIN_PRICE, anchor * (1.0 + 0.5 * impact))
+            if drift_add:
+                # Clamp so repeated events can't push drift to absurd values.
+                s["drift"] = max(-0.01, min(0.01, float(s.get("drift", 0.0)) + drift_add))
+            if vol_mult != 1.0:
+                s["vol"] = max(0.005, min(0.25, float(s.get("vol", 0.03)) * vol_mult))
 
         return {
             "time": int(time.time()),
             "title": tpl["title"],
             "ticker": ticker,
             "change": impact,
+            "detail": detail,
         }
 
     async def _sync(self, guild) -> Dict[str, dict]:
@@ -197,11 +280,11 @@ class StockMarket(commands.Cog):
         for _ in range(steps):
             for s in stocks.values():
                 price = float(s["price"])
-                anchor = float(s.get("anchor", price))
+                                                      
                 vol = float(s.get("vol", 0.03))
                 drift = float(s.get("drift", 0.0))
-                # Random shock + weak mean reversion toward the anchor.
-                r = drift + 0.02 * math.log(anchor / price) + vol * random.gauss(0.0, 1.0)
+                # Pure geometric random walk: no anchor, no mean reversion.
+                r = drift + vol * random.gauss(0.0, 1.0)
                 r = max(-0.60, min(0.60, r))  # clamp single-step moves
                 s["price"] = max(MIN_PRICE, price * math.exp(r))
 
@@ -283,7 +366,7 @@ class StockMarket(commands.Cog):
             f"**{ticker} — {s['name']}**",
             f"Price: **{fmt_price(s['price'])}** credits",
             f"Change over last {len(hist)} ticks: **{fmt_delta(start, s['price'])}**",
-            f"Volatility: {s['vol'] * 100:.1f}% per tick",
+                                                          
             "",
             sparkline(hist) or "(no history yet)",
             f"{fmt_price(min(hist) if hist else s['price'])} — {fmt_price(max(hist) if hist else s['price'])}",
@@ -304,10 +387,14 @@ class StockMarket(commands.Cog):
         lines = []
         for ev in reversed(events):
             who = "the whole market" if ev["ticker"] is None else f"**{ev['ticker']}**"
-            lines.append(
+            line = (
                 f"`{fmt_age(ev['time'])}` — **{ev['title']}** hit {who} "
                 f"({ev['change'] * 100:+.0f}%)"
             )
+            detail = ev.get("detail")
+            if detail:
+                line += f"\n> {detail}"
+            lines.append(line)
         await ctx.send("**Recent market events**\n" + "\n".join(lines))
 
     @market.command(name="buy")
@@ -526,7 +613,7 @@ class StockMarket(commands.Cog):
             stocks[ticker] = {
                 "name": name[:32],
                 "price": anchor,
-                "anchor": anchor,
+                                 
                 "vol": float(volatility),
                 "drift": 0.0,
                 "history": [anchor],

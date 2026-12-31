@@ -18,6 +18,12 @@ MAX_CATCHUP_TICKS = 288
 # the log-return maths from blowing up). Stocks can still fall arbitrarily low.
 MIN_PRICE = 0.01
 
+# Symmetric cap on a single tick's price move: a tick can move a stock by at
+# most ±40%. Applied in price space (not log space) so the upside and downside
+# are symmetric — a ±0.6 log clamp is +82% / -45% and quietly pumps volatile
+# stocks upward.
+MAX_STEP = 0.40
+
 # How much history each stock keeps (for the sparkline / chart command).
 HISTORY_LEN = 60
 
@@ -39,17 +45,20 @@ DEFAULT_INFLATION_PCT = 0.02
 SPARK = "▁▂▃▄▅▆▇█"
 
 # Seeded on first use per guild. Tune freely, or let admins add their own
-# with [p]marketset add. `drift` is the per-tick upward bias (0.0005 = +0.05%
-# per tick expected); there is no mean reversion, so a stock with positive
-# drift and lucky rolls can run a very long way up — and one with bad luck can
-# slide a long way down.
+# with [p]marketset add. `drift` is the expected per-tick growth rate of the
+# *price* (0.0008 = +0.08% per tick expected). It can be negative, and the
+# defaults deliberately include losers: inflation is a headwind for every
+# stock, and a company whose own trend doesn't outrun it decays over time.
 DEFAULT_STOCKS: Dict[str, dict] = {
-    "ACME": {"name": "Acme Anvils", "price": 120.0, "vol": 0.030, "drift": 0.0005},
-    "GLTR": {"name": "Glittercorp", "price": 42.50, "vol": 0.045, "drift": 0.0002},
-    "MOON": {"name": "Lunar Logistics", "price": 310.00, "vol": 0.055, "drift": 0.0008},
-    "POT8": {"name": "Potato Farmers Union", "price": 18.75, "vol": 0.020, "drift": 0.0001},
-    "VOLT": {"name": "Voltaic Motors", "price": 88.00, "vol": 0.040, "drift": 0.0003},
-    "ZPCL": {"name": "Zephyr Cloud", "price": 64.20, "vol": 0.036, "drift": 0.0004},
+    # Winners: drift comfortably above inflation.
+    "ACME": {"name": "Acme Anvils", "price": 120.0, "vol": 0.030, "drift": 0.0008},
+    "MOON": {"name": "Lunar Logistics", "price": 310.00, "vol": 0.055, "drift": 0.0012},
+    # Flat-ish: roughly tracks inflation.
+    "VOLT": {"name": "Voltaic Motors", "price": 88.00, "vol": 0.040, "drift": 0.0002},
+    # Losers: nominal drift below inflation, so they grind downward.
+    "GLTR": {"name": "Glittercorp", "price": 42.50, "vol": 0.045, "drift": -0.0003},
+    "POT8": {"name": "Potato Farmers Union", "price": 18.75, "vol": 0.020, "drift": -0.0006},
+    "ZPCL": {"name": "Zephyr Cloud", "price": 64.20, "vol": 0.036, "drift": -0.0002},
 }
 
 # Rare events. "scope": "all" hits every listed stock, "one" hits a random
@@ -320,31 +329,38 @@ def seed_stocks() -> Dict[str, dict]:
 class StockMarket(commands.Cog):
     """Simulated stock market paid for with Red's bank currency.
 
-    Each stock follows a pure geometric random walk (log-price moves by drift
-    plus a normal shock). There is deliberately no mean reversion: a stock can
-    compound upward for a long time or decay toward zero, and nothing pulls it
-    back. A configurable inflation rate adds a small upward drift to every
+    Each stock follows a geometric random walk. The per-tick log-return is
+
+        drift + inflation - vol^2 / 2 + vol * N(0, 1)
+
+    where `drift` is the expected growth rate of the *price* (it may be
+    negative), `inflation` is the market-wide upward tilt, and the -vol^2/2
+    term is the Ito correction: without it a volatile stock's expected price
+    grows from its own variance alone, which silently pumps penny stocks. There
+    is no mean reversion — a stock with positive drift can compound for a long
+    time, and one with negative drift can decay toward the floor. Prices are
+    clamped to a symmetric +-40% per tick so upside and downside are equal.
                                                                               
                                                                               
-                                                                             
-    stock every tick. Rare events (crashes, rallies, scandals, natural
-    disasters, and companies inventing things they really shouldn't) hit one
-                                                                    
-                                                                              
-    stock or the whole market. Every trade pays a configurable broker fee that
-    is removed from circulation. Movement is simulated lazily: whenever anyone
-    looks at the market, any ticks that elapsed since the last look are applied
-    in one go, so no background task is needed and nothing runs while idle.
+                                                                               
+                                                                           
+
+    Rare events (crashes, rallies, scandals, natural disasters, and companies
+    inventing things they really shouldn't) hit one stock or the whole market;
+    they can also permanently change a company's drift and volatility. Every
+    trade pays a configurable broker fee removed from circulation. Movement is
+    simulated lazily: when anyone looks at the market, any ticks elapsed since
+    the last look are applied in one go, so no background task is needed.
 
     Secret owner: optionally, something with very deep pockets quietly owns
     the whole economy — and it can be an actual listed company, designated
     with [p]marketset secret owner ACME. When enabled, a small per-tick chance
     fires one of a set of triggers: propping up a crash, pumping and dumping
     a stock, bailing out a dying company, swallowing a runaway winner whole,
-    or skimming a little off everything. When a company is designated as the
-    owner, its own share price quietly benefits (or pays the cost) of each
-    action. These show up in the event log as "unexplained" events with no
-    owner named — until the owner's meddling becomes too visible and a
+    or skimming a little off everything. When a company is designated, its own
+    share price benefits (or pays) for each action. These show up in the event
+                                                                          
+    log as "unexplained" until the owner's meddling becomes too visible and a
     whistleblower blows the whole thing open.
     """
 
@@ -650,6 +666,10 @@ class StockMarket(commands.Cog):
             # rather than silently attacking a vanished company.
             secret_state_changed = True
 
+        # Log-space bounds of the symmetric price-space step cap.
+        step_lo = math.log(1.0 - MAX_STEP)
+        step_hi = math.log(1.0 + MAX_STEP)
+
         tick_no = last // tick
 
         for _ in range(steps):
@@ -659,10 +679,18 @@ class StockMarket(commands.Cog):
                 price = float(s["price"])
                 vol = float(s.get("vol", 0.03))
                 drift = float(s.get("drift", 0.0))
-                # Pure geometric random walk: no anchor, no mean reversion.
-                # Inflation adds a uniform upward drift to every stock.
-                r = drift + inflation + vol * random.gauss(0.0, 1.0)
-                r = max(-0.60, min(0.60, r))  # clamp single-step moves
+
+                # Geometric random walk with an Ito correction. `drift` is the
+                # expected growth rate of the price, so the -vol^2/2 term is
+                # what stops a high-volatility stock from climbing purely on
+                # its own variance. Inflation is a uniform upward tilt on top;
+                # a stock whose drift does not beat it will still decline.
+                r = drift + inflation - 0.5 * vol * vol + vol * random.gauss(0.0, 1.0)
+
+                # Clamp the *price* move to +-MAX_STEP, symmetrically. Clamping
+                # in log space would be asymmetric in price terms (+82%/-45%
+                # for a 0.6 bound) and would slowly pump volatile stocks.
+                r = max(step_lo, min(step_hi, r))
                 s["price"] = max(MIN_PRICE, price * math.exp(r))
 
             if stocks:
@@ -1046,7 +1074,24 @@ class StockMarket(commands.Cog):
             f"gets that much extra upward drift each step."
         )
 
-    # --- secret owner --------------------------------------------------------
+    @marketset.command(name="drift")
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_drift(self, ctx, ticker: str, drift: float):
+        """Set a stock's expected price growth per tick (negative = a loser)."""
+        ticker = ticker.upper()
+        if not (-0.02 <= drift <= 0.02):
+            return await ctx.send("Drift must be between -0.02 and 0.02 per tick.")
+        async with self._lock:
+            stocks = await self._sync(ctx.guild)
+            if ticker not in stocks:
+                return await ctx.send(f"`{ticker}` is not listed.")
+            stocks[ticker]["drift"] = float(drift)
+            await self.config.guild(ctx.guild).stocks.set(stocks)
+        extra = "" if drift >= 0 else " This is a structural loser."
+        await ctx.send(
+            f"**{ticker}** now drifts **{drift * 100:+.3f}%** per tick before inflation.{extra}"
+        )
 
     @marketset.group(name="secret", invoke_without_command=True)
     @commands.guild_only()
@@ -1185,18 +1230,22 @@ class StockMarket(commands.Cog):
     @commands.guild_only()
     @checks.admin_or_permissions(manage_guild=True)
     async def marketset_add(
-        self, ctx, ticker: str, price: float, volatility: float = 0.03, *, name: str
+        self, ctx, ticker: str, price: float, volatility: float = 0.03,
+        drift: float = 0.0, *, name: str
     ):
-        """List a new stock: `[p]marketset add ACME 120 0.03 Acme Anvils`.
+        """List a new stock: `[p]marketset add ACME 120 0.03 0.0005 Acme Anvils`.
 
-        `volatility` is the standard deviation of the per-tick return
-        (0.03 = about 3% swings per tick). `price` is in credits.
+        `volatility` is the standard deviation of the per-tick return (0.03 =
+        about 3% swings per tick). `price` is in credits. `drift` is the
+        expected per-tick price growth; negative values make a structural loser.
         """
         ticker = ticker.upper()
         if price < MIN_PRICE:
             return await ctx.send(f"Price must be at least {MIN_PRICE:.2f}.")
         if not (0.001 <= volatility <= 0.5):
             return await ctx.send("Volatility must be between 0.001 and 0.5.")
+        if not (-0.02 <= drift <= 0.02):
+            return await ctx.send("Drift must be between -0.02 and 0.02 per tick.")
         if not ticker.isalnum() or len(ticker) > 8:
             return await ctx.send("Ticker must be letters/digits only, up to 8 characters.")
 
@@ -1204,18 +1253,21 @@ class StockMarket(commands.Cog):
             stocks = await self._sync(ctx.guild)
             if ticker in stocks:
                 return await ctx.send(f"`{ticker}` is already listed.")
-            anchor = float(price)
+            start = float(price)
             stocks[ticker] = {
                 "name": name[:32],
-                "price": anchor,
-                "initial": anchor,
+                "price": start,
+                "initial": start,
                 "vol": float(volatility),
-                "drift": 0.0,
-                "history": [anchor],
+                "drift": float(drift),
+                "history": [start],
             }
             await self.config.guild(ctx.guild).stocks.set(stocks)
 
-        await ctx.send(f"Listed **{ticker} — {name[:32]}** at **{fmt_price(price)}** credits.")
+        await ctx.send(
+            f"Listed **{ticker} — {name[:32]}** at **{fmt_price(price)}** credits "
+            f"(vol {volatility:g}, drift {drift:+.3%}/tick)."
+        )
 
     @marketset.command(name="remove", aliases=["delist"])
     @commands.guild_only()

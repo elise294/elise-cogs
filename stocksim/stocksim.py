@@ -242,6 +242,27 @@ EVENT_TEMPLATES = [
     },
 ]
 
+# Triggers for the secret owner of the economy. Each can be switched off
+# individually with [p]marketset secret trigger <name> off.
+SECRET_TRIGGERS = ("dip_buying", "pump_and_dump", "bailout", "takeover", "stealth_tax")
+
+SECRET_DEFAULTS = {
+    "secret_enabled": False,
+    "secret_owner": None,          # ticker of the company that secretly owns the market
+    "secret_chance": 0.3,          # percent per tick
+    "secret_cooldown": 48,         # ticks between uses of the same trigger
+    "secret_triggers": {t: True for t in SECRET_TRIGGERS},
+    "secret_pending": [],          # [{due, ticker, impact, title, detail}]
+    "secret_cooldowns": {},        # {trigger: tick number it becomes available}
+    "index_history": [],           # mean price per tick, for dip detection
+    # Exposure: how visible the secret owner's meddling has become. Each
+    # trigger adds to it; once it reaches 100 it can leak to the public.
+    "secret_exposure": 0.0,
+    "secret_exposure_add": 8.0,    # added per secret action
+    "secret_exposure_cap": 100.0,  # at/above this, leaks become possible
+    "secret_leak_chance": 2.0,     # percent per tick that a leak fires when exposed
+}
+
 
 def sparkline(values: List[float]) -> str:
     """Render a list of prices as a one-line block chart."""
@@ -288,6 +309,7 @@ def seed_stocks() -> Dict[str, dict]:
         stocks[ticker] = {
             "name": d["name"],
             "price": price,
+            "initial": price,
             "vol": float(d["vol"]),
             "drift": float(d["drift"]),
             "history": [price],
@@ -302,17 +324,28 @@ class StockMarket(commands.Cog):
     plus a normal shock). There is deliberately no mean reversion: a stock can
     compound upward for a long time or decay toward zero, and nothing pulls it
     back. A configurable inflation rate adds a small upward drift to every
-    stock every tick, so nominal prices (and the nominal credits needed to buy
-    them, and the percentage fees) creep upward while bank balances do not —
-    cash loses purchasing power relative to the market. Rare events (crashes,
-    rallies, scandals, natural disasters, and companies inventing things they
-    really shouldn't) occasionally hit one stock or the whole market; invention
-    and disaster events can permanently change a company's drift and
-    volatility. Volatility and drift are never shown to users — they have to
-    read the price history. Every trade pays a configurable broker fee that is
-    removed from circulation. Movement is simulated lazily: whenever anyone
+                                                                              
+                                                                              
+                                                                             
+    stock every tick. Rare events (crashes, rallies, scandals, natural
+    disasters, and companies inventing things they really shouldn't) hit one
+                                                                    
+                                                                              
+    stock or the whole market. Every trade pays a configurable broker fee that
+    is removed from circulation. Movement is simulated lazily: whenever anyone
     looks at the market, any ticks that elapsed since the last look are applied
     in one go, so no background task is needed and nothing runs while idle.
+
+    Secret owner: optionally, something with very deep pockets quietly owns
+    the whole economy — and it can be an actual listed company, designated
+    with [p]marketset secret owner ACME. When enabled, a small per-tick chance
+    fires one of a set of triggers: propping up a crash, pumping and dumping
+    a stock, bailing out a dying company, swallowing a runaway winner whole,
+    or skimming a little off everything. When a company is designated as the
+    owner, its own share price quietly benefits (or pays the cost) of each
+    action. These show up in the event log as "unexplained" events with no
+    owner named — until the owner's meddling becomes too visible and a
+    whistleblower blows the whole thing open.
     """
 
     def __init__(self, bot):
@@ -326,12 +359,51 @@ class StockMarket(commands.Cog):
             event_chance=DEFAULT_EVENT_CHANCE,
             inflation_pct=DEFAULT_INFLATION_PCT,
             events=[],
+            **SECRET_DEFAULTS,
         )
         # holdings: {ticker: {"shares": int, "cost": int}}  (cost = credits paid)
         self.config.register_member(holdings={}, fees_paid=0)
         # Serialises trades and market updates so concurrent commands can't
         # clobber each other's read-modify-write of the config dicts.
         self._lock = asyncio.Lock()
+
+    # ------------------------------------------------------------------ helpers
+
+    @staticmethod
+    def _flow(value: float) -> str:
+        return f"+{value:,.0f}" if value >= 0 else f"{value:,.0f}"
+
+    @staticmethod
+    def _fee(amount: int, fee_pct: float) -> int:
+        """Fee in whole credits for a trade of `amount` credits."""
+        if fee_pct <= 0 or amount <= 0:
+            return 0
+        return int(round(amount * fee_pct / 100.0))
+
+    @staticmethod
+    def _initial(s: dict) -> float:
+        """The price a stock was listed at (used for takeover/bailout tests)."""
+        val = s.get("initial")
+        if val:
+            return float(val)
+        hist = s.get("history") or [s["price"]]
+        return float(hist[0])
+
+    @staticmethod
+    def _apply_impact(stocks, ticker, impact):
+        if ticker is None:
+            for s in stocks.values():
+                s["price"] = max(MIN_PRICE, s["price"] * (1.0 + impact))
+        elif ticker in stocks:
+            s = stocks[ticker]
+            s["price"] = max(MIN_PRICE, s["price"] * (1.0 + impact))
+
+    @staticmethod
+    def _resolve_owner(stocks: Dict[str, dict], owner_ticker) -> Optional[str]:
+        if not owner_ticker:
+            return None
+        t = str(owner_ticker).upper()
+        return t if t in stocks else None
 
     # ------------------------------------------------------------------ market
 
@@ -374,6 +446,163 @@ class StockMarket(commands.Cog):
             "detail": detail,
         }
 
+    async def _run_secret_trigger(
+        self, guild, stocks, tick_no, pending, cooldowns, cooldown_ticks,
+        index_hist, triggers_on, owner, exposure_add,
+    ):
+        """Try to fire one eligible secret-owner trigger.
+
+        Returns (event_or_None, exposure_added).
+        """
+        names = [
+            n for n in SECRET_TRIGGERS
+            if triggers_on.get(n, True) and int(cooldowns.get(n, 0)) <= tick_no
+        ]
+        random.shuffle(names)
+        now = int(time.time())
+
+        for name in names:
+            ev = None
+            added = 0.0
+
+            if name == "dip_buying":
+                if len(index_hist) >= 13 and index_hist[-13] > 0:
+                    drop = index_hist[-1] / index_hist[-13] - 1.0
+                    if drop <= -0.10:
+                        impact = random.uniform(0.06, 0.15)
+                        self._apply_impact(stocks, None, impact)
+                        if owner:
+                            # The owner is the buyer, so it gains the most.
+                            self._apply_impact(stocks, owner, impact * 1.5)
+                        ev = {
+                            "time": now,
+                            "title": "Unidentified buyer steps in",
+                            "ticker": None,
+                            "change": impact,
+                            "detail": "A mysterious buyer props up the entire market.",
+                            "secret": True,
+                        }
+                        added = exposure_add
+
+            elif name == "pump_and_dump":
+                victims = [t for t in stocks if t != owner]
+                if victims:
+                    ticker = random.choice(victims)
+                    up = random.uniform(0.25, 0.60)
+                    self._apply_impact(stocks, ticker, up)
+                    pending.append({
+                        "due": tick_no + random.randint(2, 4),
+                        "ticker": ticker,
+                        "impact": -random.uniform(0.30, 0.60),
+                        "title": "Mystery seller dumps everything",
+                        "detail": f"The mystery buyer unloads every {ticker} share at once.",
+                    })
+                    if owner:
+                        # Booking the pump's profits quietly lifts the owner.
+                        self._apply_impact(stocks, owner, random.uniform(0.02, 0.06))
+                    ev = {
+                        "time": now,
+                        "title": "Mysterious buying frenzy",
+                        "ticker": ticker,
+                        "change": up,
+                        "detail": f"Someone is quietly accumulating {ticker}...",
+                        "secret": True,
+                    }
+                    added = exposure_add
+
+            elif name == "bailout":
+                doomed = [
+                    (t, s) for t, s in stocks.items()
+                    if t != owner and s["price"] < 0.25 * self._initial(s)
+                ]
+                if doomed:
+                    ticker, s = min(doomed, key=lambda kv: kv[1]["price"])
+                    impact = random.uniform(0.80, 1.50)
+                    self._apply_impact(stocks, ticker, impact)
+                    if owner:
+                        # The rescue comes out of the owner's own pocket.
+                        self._apply_impact(stocks, owner, -random.uniform(0.01, 0.03))
+                    ev = {
+                        "time": now,
+                        "title": "Secret bailout",
+                        "ticker": ticker,
+                        "change": impact,
+                        "detail": f"{ticker} is quietly rescued from the brink.",
+                        "secret": True,
+                    }
+                    added = exposure_add
+
+            elif name == "takeover":
+                runaway = [
+                    (t, s) for t, s in stocks.items()
+                    if t != owner and s["price"] >= 8.0 * self._initial(s)
+                ]
+                if runaway:
+                    ticker, s = max(runaway, key=lambda kv: kv[1]["price"])
+                    price = s["price"]
+                    premium = 1.20
+                    # Buy out every holder at a 20% premium and delist.
+                    all_members = await self.config.all_members(guild)
+                    for member_id, mdata in all_members.items():
+                        holdings = mdata.get("holdings") or {}
+                        h = holdings.get(ticker)
+                        if not h or int(h.get("shares", 0)) <= 0:
+                            continue
+                        payout = max(1, int(round(price * h["shares"] * premium)))
+                        member = guild.get_member(member_id)
+                        if member is None:
+                            try:
+                                member = await guild.fetch_member(member_id)
+                            except Exception:
+                                member = None
+                        if member is not None:
+                            try:
+                                await bank.deposit_credits(member, payout)
+                            except BalanceTooHigh:
+                                pass
+                        holdings.pop(ticker, None)
+                        await self.config.member_from_ids(
+                            guild.id, member_id
+                        ).holdings.set(holdings)
+                    stocks.pop(ticker)
+                    if owner:
+                        # A profitable acquisition lifts the owner's own stock.
+                        self._apply_impact(stocks, owner, random.uniform(0.10, 0.20))
+                    ev = {
+                        "time": now,
+                        "title": "Hostile takeover",
+                        "ticker": ticker,
+                        "change": premium - 1.0,
+                        "detail": (
+                            f"An unknown conglomerate swallows {ticker} whole; "
+                            f"every shareholder is bought out at a 20% premium."
+                        ),
+                        "secret": True,
+                    }
+                    added = exposure_add
+
+            elif name == "stealth_tax":
+                impact = -random.uniform(0.01, 0.04)
+                self._apply_impact(stocks, None, impact)
+                if owner:
+                    # The owner pockets the skim.
+                    self._apply_impact(stocks, owner, random.uniform(0.01, 0.03))
+                ev = {
+                    "time": now,
+                    "title": "Unexplained dip",
+                    "ticker": None,
+                    "change": impact,
+                    "detail": "Nothing to see here. Prices are just... a little lower.",
+                    "secret": True,
+                }
+                added = exposure_add
+
+            if ev:
+                cooldowns[name] = tick_no + max(1, int(cooldown_ticks))
+                return ev, added
+
+        return None, 0.0
+
     async def _sync(self, guild) -> Dict[str, dict]:
         """Advance the simulated market to 'now' and return the stocks dict."""
         conf = self.config.guild(guild)
@@ -400,7 +629,32 @@ class StockMarket(commands.Cog):
         events = list(data.get("events", []))
         events_changed = False
 
+        secret_on = bool(data.get("secret_enabled", False))
+        secret_chance = float(data.get("secret_chance", SECRET_DEFAULTS["secret_chance"])) / 100.0
+        cooldown_ticks = int(data.get("secret_cooldown", SECRET_DEFAULTS["secret_cooldown"]))
+        triggers_on = dict(data.get("secret_triggers", SECRET_DEFAULTS["secret_triggers"]))
+        pending = list(data.get("secret_pending", []))
+        cooldowns = dict(data.get("secret_cooldowns", {}))
+        index_hist = list(data.get("index_history", []))
+        owner_ticker = data.get("secret_owner")
+        exposure = float(data.get("secret_exposure", 0.0))
+        exposure_add = float(data.get("secret_exposure_add", SECRET_DEFAULTS["secret_exposure_add"]))
+        exposure_cap = float(data.get("secret_exposure_cap", SECRET_DEFAULTS["secret_exposure_cap"]))
+        leak_chance = float(data.get("secret_leak_chance", SECRET_DEFAULTS["secret_leak_chance"])) / 100.0
+
+        owner = self._resolve_owner(stocks, owner_ticker) if secret_on else None
+        secret_state_changed = False
+
+        if secret_on and owner_ticker and owner is None:
+            # The designated owner is no longer listed; keep the owner dormant
+            # rather than silently attacking a vanished company.
+            secret_state_changed = True
+
+        tick_no = last // tick
+
         for _ in range(steps):
+            tick_no += 1
+
             for s in stocks.values():
                 price = float(s["price"])
                 vol = float(s.get("vol", 0.03))
@@ -411,11 +665,71 @@ class StockMarket(commands.Cog):
                 r = max(-0.60, min(0.60, r))  # clamp single-step moves
                 s["price"] = max(MIN_PRICE, price * math.exp(r))
 
+            if stocks:
+                index = sum(s["price"] for s in stocks.values()) / len(stocks)
+                index_hist.append(index)
+                if len(index_hist) > HISTORY_LEN:
+                    del index_hist[: len(index_hist) - HISTORY_LEN]
+
+            # Resolve anything the secret owner had queued for this tick.
+            if secret_on and pending:
+                keep = []
+                for p in pending:
+                    if int(p["due"]) <= tick_no:
+                        self._apply_impact(stocks, p.get("ticker"), float(p["impact"]))
+                        events.append({
+                            "time": int(time.time()),
+                            "title": p["title"],
+                            "ticker": p.get("ticker"),
+                            "change": float(p["impact"]),
+                            "detail": p.get("detail"),
+                            "secret": True,
+                        })
+                        events_changed = True
+                    else:
+                        keep.append(p)
+                pending = keep
+
             if event_chance > 0 and random.random() < event_chance:
                 ev = self._apply_event(stocks)
                 if ev:
                     events.append(ev)
                     events_changed = True
+
+            # Whistleblower leak: once exposure is at the cap, the secret can
+            # spill into public view.
+            if secret_on and owner and exposure >= exposure_cap and leak_chance > 0:
+                if random.random() < leak_chance:
+                    leak_impact = -random.uniform(0.15, 0.35)
+                    self._apply_impact(stocks, owner, leak_impact)
+                    owner_name = stocks[owner]["name"]
+                    events.append({
+                        "time": int(time.time()),
+                        "title": "Whistleblower exposes secret owner",
+                        "ticker": owner,
+                        "change": leak_impact,
+                        "detail": (
+                            f"Leaked documents reveal that {owner_name} ({owner}) "
+                            f"secretly owns the entire market. Shares react badly."
+                        ),
+                    })
+                    events_changed = True
+                    exposure = 0.0
+                    secret_state_changed = True
+
+            if secret_on and secret_chance > 0:
+                if random.random() < secret_chance:
+                    ev, added = await self._run_secret_trigger(
+                        guild, stocks, tick_no, pending, cooldowns,
+                        cooldown_ticks, index_hist, triggers_on, owner,
+                        exposure_add,
+                    )
+                    if ev:
+                        events.append(ev)
+                        events_changed = True
+                        if owner:
+                            exposure = min(exposure_cap * 3, exposure + added)
+                            secret_state_changed = True
 
             for s in stocks.values():
                 hist = s.setdefault("history", [])
@@ -425,20 +739,26 @@ class StockMarket(commands.Cog):
 
         await conf.stocks.set(stocks)
         await conf.last_tick.set(last + steps * tick)
+        await conf.index_history.set(index_hist)
         if events_changed:
             await conf.events.set(events[-EVENT_LEN:])
+        if secret_on:
+            await conf.secret_pending.set(pending)
+            await conf.secret_cooldowns.set(cooldowns)
+            if secret_state_changed:
+                await conf.secret_exposure.set(exposure)
         return stocks
 
-    @staticmethod
-    def _flow(value: float) -> str:
-        return f"+{value:,.0f}" if value >= 0 else f"{value:,.0f}"
+                 
+                                   
+                                                                  
 
-    @staticmethod
-    def _fee(amount: int, fee_pct: float) -> int:
-        """Fee in whole credits for a trade of `amount` credits."""
-        if fee_pct <= 0 or amount <= 0:
-            return 0
-        return int(round(amount * fee_pct / 100.0))
+                 
+                                                 
+                                                                   
+                                       
+                    
+                                                   
 
     # ------------------------------------------------------------------ commands
 
@@ -513,6 +833,8 @@ class StockMarket(commands.Cog):
                 f"`{fmt_age(ev['time'])}` — **{ev['title']}** hit {who} "
                 f"({ev['change'] * 100:+.0f}%)"
             )
+            if ev.get("secret"):
+                line += " *(unexplained)*"
             detail = ev.get("detail")
             if detail:
                 line += f"\n> {detail}"
@@ -724,6 +1046,141 @@ class StockMarket(commands.Cog):
             f"gets that much extra upward drift each step."
         )
 
+    # --- secret owner --------------------------------------------------------
+
+    @marketset.group(name="secret", invoke_without_command=True)
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_secret(self, ctx):
+        """Configure the secret owner of the economy and its triggers."""
+        async with self._lock:
+            await self._sync(ctx.guild)
+        data = await self.config.guild(ctx.guild).all()
+        owner = data.get("secret_owner")
+        owner_line = (
+            f"`{owner}` (listed company)" if owner else "none — generic deep pockets"
+        )
+        lines = [
+            f"Secret owner: **{'enabled' if data['secret_enabled'] else 'disabled'}**",
+            f"Owner: {owner_line}",
+            f"Chance: **{data['secret_chance']:g}%** per tick",
+            f"Cooldown: **{data['secret_cooldown']}** ticks between uses",
+            f"Exposure: **{data.get('secret_exposure', 0.0):.0f} / "
+            f"{data.get('secret_exposure_cap', 100.0):.0f}** "
+            f"(leaks at {data.get('secret_leak_chance', 2.0):g}% per tick once full)",
+            f"Pending actions: **{len(data.get('secret_pending', []))}**",
+            "Triggers:",
+        ]
+        for name in SECRET_TRIGGERS:
+            on = data["secret_triggers"].get(name, True)
+            lines.append(f"- `{name}`: **{'on' if on else 'off'}**")
+        await ctx.send("\n".join(lines))
+
+    @marketset_secret.command(name="owner")
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_secret_owner(self, ctx, ticker: str):
+        """Designate a listed company as the secret owner: `owner ACME` or `owner none`."""
+        if ticker.lower() in ("none", "off", "clear"):
+            await self.config.guild(ctx.guild).secret_owner.set(None)
+            return await ctx.send("Cleared the designated secret owner.")
+
+        ticker = ticker.upper()
+        async with self._lock:
+            stocks = await self._sync(ctx.guild)
+        if ticker not in stocks:
+            return await ctx.send(f"`{ticker}` is not listed. Try `{ctx.prefix}market list`.")
+
+        await self.config.guild(ctx.guild).secret_owner.set(ticker)
+        await ctx.send(
+            f"**{ticker} — {stocks[ticker]['name']}** has been designated the secret owner "
+            f"of the economy. It will quietly steer events in its own favour."
+        )
+
+    @marketset_secret.command(name="enable")
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_secret_enable(self, ctx):
+        """Turn the secret owner on."""
+        await self.config.guild(ctx.guild).secret_enabled.set(True)
+        await ctx.send("The secret owner is now active. Nobody tell the shareholders.")
+
+    @marketset_secret.command(name="disable")
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_secret_disable(self, ctx):
+        """Turn the secret owner off and clear anything it had queued."""
+        await self.config.guild(ctx.guild).secret_enabled.set(False)
+        await self.config.guild(ctx.guild).secret_pending.set([])
+        await self.config.guild(ctx.guild).secret_cooldowns.set({})
+        await self.config.guild(ctx.guild).secret_exposure.set(0.0)
+        await ctx.send("The secret owner has gone quiet; pending actions cleared.")
+
+    @marketset_secret.command(name="chance")
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_secret_chance(self, ctx, percent_per_tick: float):
+        """Per-tick chance that a secret trigger fires, in percent."""
+        if not (0.0 <= percent_per_tick <= 100.0):
+            return await ctx.send("Chance must be between 0 and 100 percent.")
+        await self.config.guild(ctx.guild).secret_chance.set(float(percent_per_tick))
+        await ctx.send(
+            f"Secret triggers now roll with a **{percent_per_tick:g}%** chance per tick."
+        )
+
+    @marketset_secret.command(name="cooldown")
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_secret_cooldown(self, ctx, ticks: int):
+        """Ticks a trigger must wait before it can fire again."""
+        if ticks < 1:
+            return await ctx.send("Cooldown must be at least 1 tick.")
+        await self.config.guild(ctx.guild).secret_cooldown.set(ticks)
+        await ctx.send(f"Secret trigger cooldown set to **{ticks}** ticks.")
+
+    @marketset_secret.command(name="exposure")
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_secret_exposure(self, ctx, amount: float):
+        """Set how exposed the secret owner currently is (0–300)."""
+        if not (0.0 <= amount <= 300.0):
+            return await ctx.send("Exposure must be between 0 and 300.")
+        await self.config.guild(ctx.guild).secret_exposure.set(float(amount))
+        await ctx.send(f"Secret owner exposure set to **{amount:g}**.")
+
+    @marketset_secret.command(name="leakchance")
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_secret_leakchance(self, ctx, percent_per_tick: float):
+        """Per-tick chance the owner is exposed once exposure is full."""
+        if not (0.0 <= percent_per_tick <= 100.0):
+            return await ctx.send("Chance must be between 0 and 100 percent.")
+        await self.config.guild(ctx.guild).secret_leak_chance.set(float(percent_per_tick))
+        await ctx.send(
+            f"Once fully exposed, leaks now have a **{percent_per_tick:g}%** chance per tick."
+        )
+
+    @marketset_secret.command(name="trigger")
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_secret_trigger(self, ctx, name: str, state: str):
+        """Switch one trigger on or off: `[p]marketset secret trigger takeover on`."""
+        name = name.lower()
+        if name not in SECRET_TRIGGERS:
+            return await ctx.send(
+                "Unknown trigger. Valid ones: " + ", ".join(f"`{t}`" for t in SECRET_TRIGGERS)
+            )
+        if state.lower() not in ("on", "off", "true", "false", "yes", "no"):
+            return await ctx.send("Say `on` or `off`.")
+        enabled = state.lower() in ("on", "true", "yes")
+        async with self._lock:
+            triggers = dict(await self.config.guild(ctx.guild).secret_triggers())
+            triggers[name] = enabled
+            await self.config.guild(ctx.guild).secret_triggers.set(triggers)
+        await ctx.send(f"Trigger `{name}` is now **{'on' if enabled else 'off'}**.")
+
+    # --- stocks --------------------------------------------------------------
+
     @marketset.command(name="add")
     @commands.guild_only()
     @checks.admin_or_permissions(manage_guild=True)
@@ -751,6 +1208,7 @@ class StockMarket(commands.Cog):
             stocks[ticker] = {
                 "name": name[:32],
                 "price": anchor,
+                "initial": anchor,
                 "vol": float(volatility),
                 "drift": 0.0,
                 "history": [anchor],
@@ -771,6 +1229,14 @@ class StockMarket(commands.Cog):
                 return await ctx.send(f"`{ticker}` is not listed.")
             stocks.pop(ticker)
             await self.config.guild(ctx.guild).stocks.set(stocks)
+            owner = await self.config.guild(ctx.guild).secret_owner()
+            if owner and str(owner).upper() == ticker:
+                await self.config.guild(ctx.guild).secret_owner.set(None)
+                await ctx.send(
+                    f"Delisted **{ticker}**. It was the designated secret owner, "
+                    f"so the owner designation has been cleared."
+                )
+                return
 
         await ctx.send(f"Delisted **{ticker}**.")
 

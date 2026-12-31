@@ -30,6 +30,40 @@ MAX_STEP = 0.40
 MIN_DRIFT, MAX_DRIFT = -0.02, 0.02
 MIN_VOL, MAX_VOL = 0.0, 0.05
 
+# ----------------------------------------------------------------------------
+# Share supply
+# ----------------------------------------------------------------------------
+# Every listed company has a limited number of shares. Players cannot buy more
+# than exist: a buy is refused if the order would exceed the shares not already
+# held by anyone.
+#
+# INVARIANT: a player's share count is only ever changed by that player's own
+# `market buy` / `market sell` commands. Nothing in the simulation — issuance,
+# buybacks, events, the secret owner, a reset — reduces, replaces, redeems or
+# deletes shares someone holds. Existing holders are only diluted (their shares
+# keep the same count but are worth less per share) when the company issues
+# more, and the float is never allowed to shrink below what players hold.
+#
+# Issuance is driven by performance. When the price has run well above the
+# level the company last issued at, it sells new shares into that strength. The
+# proceeds lift the company's value by less than the dilution, so the price per
+# share falls. After a collapse the company does the opposite: it buys back and
+# retires shares, which lifts the price of the ones that remain — capped so the
+# float never drops below the shares players hold, plus one. Either action puts
+# the company on a cooldown before it can act again.
+#
+# A bigger float also calms the stock: volatility is damped as the share count
+# grows (and is not raised by buybacks).
+DEFAULT_ISSUED_MARKET_CAP = 1_000_000.0  # used to size a fresh listing's float
+OFFERING_TRIGGER_MULT = 1.60      # price >= this x issue price -> issue shares
+BUYBACK_TRIGGER_MULT = 0.55       # price <= this x issue price -> buy back
+OFFERING_SIZE = (0.10, 0.30)      # new shares as a fraction of the float
+BUYBACK_SIZE = (0.05, 0.15)       # shares retired as a fraction of the float
+OFFERING_DISCOUNT = (0.03, 0.10)  # new shares sold at this discount to market
+OFFERING_COOLDOWN_TICKS = 48      # ticks before the company can act again
+VOL_DAMPING_EXPONENT = 0.30       # vol scales as (initial_shares/issued)^exponent
+MIN_SHARE_VOL_FACTOR = 0.35       # never damp volatility below this factor
+
 # How much history each stock keeps (for the sparkline / chart command).
 HISTORY_LEN = 60
 
@@ -53,15 +87,10 @@ SPARK = "▁▂▃▄▅▆▇█"
 # Seeded on first use per guild. `drift` here is only a placeholder — the first
 # day's regime assignment overwrites it (see DAILY_* below). Tune freely, or
 # let admins add their own with [p]marketset add.
-                                                                         
-                                                                          
 DEFAULT_STOCKS: Dict[str, dict] = {
-                                                 
     "ACME": {"name": "Acme Anvils", "price": 120.0, "vol": 0.030, "drift": 0.0008},
     "MOON": {"name": "Lunar Logistics", "price": 310.00, "vol": 0.055, "drift": 0.0012},
-                                         
     "VOLT": {"name": "Voltaic Motors", "price": 88.00, "vol": 0.040, "drift": 0.0002},
-                                                                    
     "GLTR": {"name": "Glittercorp", "price": 42.50, "vol": 0.045, "drift": -0.0003},
     "POT8": {"name": "Potato Farmers Union", "price": 18.75, "vol": 0.020, "drift": -0.0006},
     "ZPCL": {"name": "Zephyr Cloud", "price": 64.20, "vol": 0.036, "drift": -0.0002},
@@ -85,8 +114,7 @@ DEFAULT_STOCKS: Dict[str, dict] = {
 # The numbers below are *median* per-tick growth targets. Volatility drag
 # (vol^2/2 per tick) is added back to the effective drift before the walk, so a
 # "winner" really does go up typically rather than only in expectation — a
-# volatile stock no longer decays just for being volatile. Losers are losers by
-# assignment instead of by accident.
+# volatile stock no longer decays just for being volatile.
 DAILY_WINNERS = 2
 DAILY_LOSERS = 2
 DAILY_WINNER_DRIFT = (0.0008, 0.0030)    # +0.08% .. +0.30% per tick
@@ -352,10 +380,16 @@ def fmt_age(ts: int) -> str:
     return f"{delta // 86400}d ago"
 
 
+def default_shares(price: float) -> int:
+    """A sensible opening float for a stock listed at `price`."""
+    return max(100, int(round(DEFAULT_ISSUED_MARKET_CAP / max(MIN_PRICE, price))))
+
+
 def seed_stocks() -> Dict[str, dict]:
     stocks = {}
     for ticker, d in DEFAULT_STOCKS.items():
         price = float(d["price"])
+        shares = default_shares(price)
         stocks[ticker] = {
             "name": d["name"],
             "price": price,
@@ -363,6 +397,10 @@ def seed_stocks() -> Dict[str, dict]:
             "vol": float(d["vol"]),
             "drift": float(d["drift"]),
             "role": "neutral",
+            "shares_issued": shares,
+            "initial_shares": shares,
+            "issue_price": price,
+            "offering_cooldown": 0,
             "history": [price],
         }
     return stocks
@@ -395,6 +433,17 @@ class StockMarket(commands.Cog):
     winner to loser. The secret owner is exempt and keeps its own drift.
     Volatility is still re-rolled every 20 ticks, skewed low.
 
+    Every company has a limited number of shares. Players cannot buy more than
+    exist (a buy is refused if the float has nothing left for sale). Existing
+    shares are never taken, redeemed or deleted: a player's share count changes
+    only when that player buys or sells. When a company performs well and its
+    price runs well above the level it last issued at, it sells new shares into
+    the strength, which dilutes existing holders — the price per share falls by
+    the dilution factor. After a collapse it buys shares back and retires them,
+    which lifts the price of those that remain (the float is never taken below
+    what players hold, plus one share). A bigger float also dampens the stock's
+    volatility.
+
     Rare events (crashes, rallies, scandals, natural disasters, and companies
     inventing things they really shouldn't) hit one stock or the whole market;
     they can also change a company's drift and volatility (though the next day's
@@ -407,11 +456,12 @@ class StockMarket(commands.Cog):
     the whole economy — and it can be an actual listed company, designated
     with [p]marketset secret owner ACME. When enabled, a small per-tick chance
     fires one of a set of triggers: propping up a crash, pumping and dumping
-    a stock, bailing out a dying company, swallowing a runaway winner whole,
-    or skimming a little off everything. When a company is designated, its own
+    a stock, bailing out a dying company, bidding up a runaway winner, or
+    skimming a little off everything. When a company is designated, its own
     share price benefits (or pays) for each action. These show up in the event
     log as "unexplained" until the owner's meddling becomes too visible and a
-    whistleblower blows the whole thing open.
+    whistleblower blows the whole thing open. No trigger ever touches a
+    player's share count.
     """
 
     def __init__(self, bot):
@@ -522,6 +572,93 @@ class StockMarket(commands.Cog):
             u = random.random() ** VOL_REROLL_POWER
             s["vol"] = MIN_VOL + (MAX_VOL - MIN_VOL) * u
 
+    @staticmethod
+    def _effective_vol(s: dict) -> float:
+        """Volatility after the damping effect of a larger share float."""
+        vol = float(s.get("vol", 0.03))
+        initial_shares = int(s.get("initial_shares", 0) or 0)
+        issued = int(s.get("shares_issued", 0) or 0)
+        if initial_shares > 0 and issued > 0:
+            damp = (initial_shares / issued) ** VOL_DAMPING_EXPONENT
+            vol *= max(MIN_SHARE_VOL_FACTOR, min(1.0, damp))
+        return vol
+
+    @staticmethod
+    def _maybe_issue(s: dict, ticker: str, tick_no: int, held: int) -> Optional[dict]:
+        """Issue new shares after a big run-up, or buy shares back after a fall.
+
+        `held` is how many shares players hold. Nothing here ever changes a
+        player's share count: issuance only dilutes the price, and buybacks are
+        capped so the float never drops below `held + 1`.
+
+        Returns an event record if the company acted, otherwise None.
+        """
+        issued = int(s.get("shares_issued", 0) or 0)
+        if issued <= 0:
+            return None
+        if tick_no < int(s.get("offering_cooldown", 0) or 0):
+            return None
+        price = float(s["price"])
+        issue_price = float(s.get("issue_price", price) or price)
+        if issue_price <= 0:
+            return None
+
+        if price >= issue_price * OFFERING_TRIGGER_MULT:
+            frac = random.uniform(*OFFERING_SIZE)
+            new_shares = max(1, int(round(issued * frac)))
+            discount = random.uniform(*OFFERING_DISCOUNT)
+            # Market value before, plus the proceeds the company actually gets
+            # for the new shares (sold at a discount).
+            proceeds = new_shares * price * (1.0 - discount)
+            total_shares = issued + new_shares
+            new_price = max(MIN_PRICE, (price * issued + proceeds) / total_shares)
+            s["shares_issued"] = total_shares
+            s["price"] = new_price
+            s["issue_price"] = new_price
+            s["offering_cooldown"] = tick_no + OFFERING_COOLDOWN_TICKS
+            return {
+                "time": int(time.time()),
+                "title": "Secondary offering",
+                "ticker": ticker,
+                "change": new_price / price - 1.0,
+                "detail": (
+                    f"{s['name']} issues {new_shares:,} new shares ({frac * 100:.0f}% of the "
+                    f"float) at a {discount * 100:.0f}% discount. Existing shares are diluted "
+                    f"— nobody's holdings change."
+                ),
+            }
+
+        if price <= issue_price * BUYBACK_TRIGGER_MULT:
+            # Never retire so many that the float would dip below what players
+            # hold; they must always be able to sell, and their shares are
+            # never bought in against their will.
+            headroom = issued - held - 1
+            if headroom <= 0:
+                return None
+            frac = random.uniform(*BUYBACK_SIZE)
+            retired = min(headroom, max(1, int(round(issued * frac))))
+            if retired <= 0:
+                return None
+            total_shares = issued - retired
+            new_price = max(MIN_PRICE, price * issued / total_shares)
+            s["shares_issued"] = total_shares
+            s["price"] = new_price
+            s["issue_price"] = new_price
+            s["offering_cooldown"] = tick_no + OFFERING_COOLDOWN_TICKS
+            return {
+                "time": int(time.time()),
+                "title": "Share buyback",
+                "ticker": ticker,
+                "change": new_price / price - 1.0,
+                "detail": (
+                    f"{s['name']} buys back and retires {retired:,} shares "
+                    f"({frac * 100:.0f}% of the float). The remaining shares are worth more; "
+                    f"holders keep every share they had."
+                ),
+            }
+
+        return None
+
     # ------------------------------------------------------------------ market
 
     @staticmethod
@@ -573,7 +710,8 @@ class StockMarket(commands.Cog):
     ):
         """Try to fire one eligible secret-owner trigger.
 
-        Returns (event_or_None, exposure_added).
+        None of these touch player holdings — they only move prices and the
+        owner's own stock. Returns (event_or_None, exposure_added).
         """
         names = [
             n for n in SECRET_TRIGGERS
@@ -660,43 +798,23 @@ class StockMarket(commands.Cog):
                 ]
                 if runaway:
                     ticker, s = max(runaway, key=lambda kv: kv[1]["price"])
-                    price = s["price"]
-                    premium = 1.20
-                    # Buy out every holder at a 20% premium and delist.
-                    all_members = await self.config.all_members(guild)
-                    for member_id, mdata in all_members.items():
-                        holdings = mdata.get("holdings") or {}
-                        h = holdings.get(ticker)
-                        if not h or int(h.get("shares", 0)) <= 0:
-                            continue
-                        payout = max(1, int(round(price * h["shares"] * premium)))
-                        member = guild.get_member(member_id)
-                        if member is None:
-                            try:
-                                member = await guild.fetch_member(member_id)
-                            except Exception:
-                                member = None
-                        if member is not None:
-                            try:
-                                await bank.deposit_credits(member, payout)
-                            except BalanceTooHigh:
-                                pass
-                        holdings.pop(ticker, None)
-                        await self.config.member_from_ids(
-                            guild.id, member_id
-                        ).holdings.set(holdings)
-                    stocks.pop(ticker)
+                    premium = random.uniform(0.20, 0.45)
+                    # The conglomerate bids for control and the price jumps.
+                    # The stock stays listed and holders keep every share they
+                    # hold — no forced buyout.
+                    self._apply_impact(stocks, ticker, premium)
                     if owner:
                         # A profitable acquisition lifts the owner's own stock.
                         self._apply_impact(stocks, owner, random.uniform(0.10, 0.20))
                     ev = {
                         "time": now,
-                        "title": "Hostile takeover",
+                        "title": "Hostile takeover bid",
                         "ticker": ticker,
-                        "change": premium - 1.0,
+                        "change": premium,
                         "detail": (
-                            f"An unknown conglomerate swallows {ticker} whole; "
-                            f"every shareholder is bought out at a 20% premium."
+                            f"An unknown conglomerate bids for control of {ticker} at a "
+                            f"{premium * 100:.0f}% premium. The company stays listed and "
+                            f"shareholders keep their shares."
                         ),
                         "secret": True,
                     }
@@ -724,6 +842,16 @@ class StockMarket(commands.Cog):
 
         return None, 0.0
 
+    async def _held_map(self, guild) -> Dict[str, int]:
+        """Shares held per ticker by all players in this guild."""
+        held: Dict[str, int] = {}
+        for mdata in (await self.config.all_members(guild)).values():
+            for ticker, h in (mdata.get("holdings") or {}).items():
+                n = int(h.get("shares", 0))
+                if n > 0:
+                    held[ticker] = held.get(ticker, 0) + n
+        return held
+
     async def _sync(self, guild) -> Dict[str, dict]:
         """Advance the simulated market to 'now' and return the stocks dict."""
         conf = self.config.guild(guild)
@@ -745,10 +873,29 @@ class StockMarket(commands.Cog):
             await conf.last_tick.set(now)
             return stocks
 
+        # Shares held by players, used to keep the float honest. Read once per
+        # sync; the simulation never writes to member holdings.
+        held_map = await self._held_map(guild)
+
+        # Migrate stock entries created before companies had a limited share
+        # supply: give each one a float sized from its current price, and never
+        # smaller than what players already hold.
+        migrated = False
+        for ticker, s in stocks.items():
+            if "shares_issued" not in s:
+                sh = max(default_shares(float(s["price"])), held_map.get(ticker, 0) + 1)
+                s["shares_issued"] = sh
+                s["initial_shares"] = sh
+                s["issue_price"] = float(s["price"])
+                s["offering_cooldown"] = 0
+                migrated = True
+
         tick = max(10, int(data["tick_seconds"]))
         last = int(data["last_tick"] or now)
         steps = (now - last) // tick
         if steps <= 0:
+            if migrated:
+                await conf.stocks.set(stocks)
             return stocks
 
         steps = min(steps, MAX_CATCHUP_TICKS)
@@ -765,7 +912,6 @@ class StockMarket(commands.Cog):
         pending = list(data.get("secret_pending", []))
         cooldowns = dict(data.get("secret_cooldowns", {}))
         index_hist = list(data.get("index_history", []))
-                                               
         exposure = float(data.get("secret_exposure", 0.0))
         exposure_add = float(data.get("secret_exposure_add", SECRET_DEFAULTS["secret_exposure_add"]))
         exposure_cap = float(data.get("secret_exposure_cap", SECRET_DEFAULTS["secret_exposure_cap"]))
@@ -773,7 +919,6 @@ class StockMarket(commands.Cog):
 
         owner = self._resolve_owner(stocks, owner_ticker) if secret_on else None
         secret_state_changed = False
-
         if secret_on and owner_ticker and owner is None:
             # The designated owner is no longer listed; keep the owner dormant
             # rather than silently attacking a vanished company.
@@ -799,7 +944,8 @@ class StockMarket(commands.Cog):
 
             for s in stocks.values():
                 price = float(s["price"])
-                vol = float(s.get("vol", 0.03))
+                # A bigger share float quiets the stock down.
+                vol = self._effective_vol(s)
                 drift = float(s.get("drift", 0.0))
 
                 # `drift` is the intended *median* per-tick growth. Volatility
@@ -816,6 +962,15 @@ class StockMarket(commands.Cog):
                 # for a 0.6 bound) and would slowly pump volatile stocks.
                 r = max(step_lo, min(step_hi, r))
                 s["price"] = max(MIN_PRICE, price * math.exp(r))
+
+            # Companies act on their own performance: issue shares into a
+            # big run-up, buy them back after a collapse. Neither ever changes
+            # how many shares a player holds.
+            for ticker, s in list(stocks.items()):
+                offering = self._maybe_issue(s, ticker, tick_no, held_map.get(ticker, 0))
+                if offering:
+                    events.append(offering)
+                    events_changed = True
 
             if stocks:
                 index = sum(s["price"] for s in stocks.values()) / len(stocks)
@@ -935,7 +1090,7 @@ class StockMarket(commands.Cog):
     @market.command(name="info", aliases=["chart", "quote"])
     @commands.guild_only()
     async def market_info(self, ctx, ticker: str):
-        """Show details and a chart for one stock."""
+        """Show details, the share float and a chart for one stock."""
         ticker = ticker.upper()
         async with self._lock:
             stocks = await self._sync(ctx.guild)
@@ -944,12 +1099,22 @@ class StockMarket(commands.Cog):
         if not s:
             return await ctx.send(f"`{ticker}` is not listed. Try `{ctx.prefix}market list`.")
 
+        held = await self._held_shares(ctx.guild, ticker)
+        offered = int(s.get("shares_issued", 0) or 0)
         hist = s.get("history", [])
         start = hist[0] if hist else s["price"]
         lines = [
             f"**{ticker} — {s['name']}**",
             f"Price: **{fmt_price(s['price'])}** credits",
             f"Change over last {len(hist)} ticks: **{fmt_delta(start, s['price'])}**",
+        ]
+        if offered > 0:
+            available = max(0, offered - held)
+            lines.append(
+                f"Shares issued: **{offered:,}** — **{held:,}** held by players, "
+                f"**{available:,}** available to buy"
+            )
+        lines += [
             "",
             sparkline(hist) or "(no history yet)",
             f"{fmt_price(min(hist) if hist else s['price'])} — {fmt_price(max(hist) if hist else s['price'])}",
@@ -982,6 +1147,10 @@ class StockMarket(commands.Cog):
             lines.append(line)
         await ctx.send("**Recent market events**\n" + "\n".join(lines))
 
+    async def _held_shares(self, guild, ticker: str) -> int:
+        """How many shares of `ticker` are held by players in this guild."""
+        return (await self._held_map(guild)).get(ticker, 0)
+
     @market.command(name="buy")
     @commands.guild_only()
     async def market_buy(self, ctx, ticker: str, shares: int):
@@ -997,6 +1166,23 @@ class StockMarket(commands.Cog):
             s = stocks.get(ticker)
             if not s:
                 return await ctx.send(f"`{ticker}` is not listed. Try `{ctx.prefix}market list`.")
+
+            # Limited supply: only shares the company has issued and nobody
+            # holds yet can be bought.
+            offered = int(s.get("shares_issued", 0) or 0)
+            if offered > 0:
+                held = await self._held_shares(ctx.guild, ticker)
+                available = max(0, offered - held)
+                if shares > available:
+                    if available == 0:
+                        return await ctx.send(
+                            f"All **{offered:,}** issued **{ticker}** shares are already held — "
+                            f"there are none left for sale."
+                        )
+                    return await ctx.send(
+                        f"Only **{available:,}** of the **{offered:,}** issued **{ticker}** "
+                        f"shares are left to buy."
+                    )
 
             fee_pct = float(await self.config.guild(ctx.guild).fee_pct())
             notional = max(1, int(round(s["price"] * shares)))
@@ -1211,6 +1397,35 @@ class StockMarket(commands.Cog):
             f"until then unless `{ticker}` is the secret owner."
         )
 
+    @marketset.command(name="shares")
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_shares(self, ctx, ticker: str, shares: int):
+        """Set how many shares a company has issued (can't go below shares held)."""
+        ticker = ticker.upper()
+        if shares < 1:
+            return await ctx.send("A company must have at least one share issued.")
+        async with self._lock:
+            stocks = await self._sync(ctx.guild)
+            if ticker not in stocks:
+                return await ctx.send(f"`{ticker}` is not listed.")
+            held = await self._held_shares(ctx.guild, ticker)
+            if shares < held:
+                return await ctx.send(
+                    f"Players already hold **{held:,}** shares of **{ticker}**, so it "
+                    f"can't have fewer than that issued. Nobody's holdings are ever reduced."
+                )
+            s = stocks[ticker]
+            s["shares_issued"] = int(shares)
+            s["initial_shares"] = int(shares)
+            s["issue_price"] = float(s["price"])
+            s["offering_cooldown"] = 0
+            await self.config.guild(ctx.guild).stocks.set(stocks)
+        await ctx.send(
+            f"**{ticker}** now has **{shares:,}** shares issued "
+            f"({held:,} held by players, {shares - held:,} available)."
+        )
+
     @marketset.group(name="regime", invoke_without_command=True)
     @commands.guild_only()
     @checks.admin_or_permissions(manage_guild=True)
@@ -1288,6 +1503,8 @@ class StockMarket(commands.Cog):
         if not stocks:
             return await ctx.send("The market is empty.")
 
+        held_by = await self._held_map(ctx.guild)
+
         inflation = float(data.get("inflation_pct", DEFAULT_INFLATION_PCT)) / 100.0
         owner = data.get("secret_owner")
         owner = str(owner).upper() if owner else None
@@ -1303,18 +1520,21 @@ class StockMarket(commands.Cog):
         remaining = day - (tick_no % day)
 
         lines = [
-            f"{'Ticker':<6} {'Vol':>6} {'Drift':>9} {'+Infl':>8} {'Med':>8} {'E[r]':>8} {'vsInit':>8}  Role",
-            "-" * 78,
+            f"{'Ticker':<6} {'Vol':>6} {'Drift':>9} {'+Infl':>8} {'Med':>8} "
+            f"{'Shares':>10} {'Held':>5} {'vsInit':>8}  Role",
+            "-" * 92,
         ]
         for ticker in sorted(stocks):
             s = stocks[ticker]
-            vol = float(s.get("vol", 0.03))
+            vol = self._effective_vol(s)
             drift = float(s.get("drift", 0.0))
             eff = max(MIN_DRIFT, min(MAX_DRIFT, drift + 0.5 * vol * vol))
             median = drift + inflation                      # typical (median) growth/tick
             expected = eff + inflation + 0.5 * vol * vol    # E[price] growth/tick
             initial = self._initial(s)
             mult = s["price"] / initial if initial > 0 else 0.0
+            issued = int(s.get("shares_issued", 0) or 0)
+            held_pct = (held_by.get(ticker, 0) / issued * 100.0) if issued else 0.0
 
             role = "SECRET OWNER" if (owner and ticker == owner) else str(
                 s.get("role", "neutral")
@@ -1323,22 +1543,19 @@ class StockMarket(commands.Cog):
             if s["price"] <= MIN_PRICE * 1.001:
                 flags.append("AT FLOOR")
             if abs(drift + 0.5 * vol * vol) > MAX_DRIFT:
-                                     
-                                                                      
                 flags.append("drift clamped")
             if vol >= MAX_VOL - 1e-9 or vol <= MIN_VOL + 1e-9:
                 flags.append("vol clamped")
 
             lines.append(
                 f"{ticker:<6} {vol:>6.3f} {drift * 100:>+8.3f}% {inflation * 100:>+7.3f}% "
-                f"{median * 100:>+7.3f}% {expected * 100:>+7.3f}% {mult:>7.2f}x  "
+                f"{median * 100:>+7.3f}% {issued:>10,} {held_pct:>4.0f}% {mult:>7.2f}x  "
                 + ", ".join(flags)
             )
 
-        ticks_per_day_count = day
         lines.append("")
         lines.append(
-            f"tick {tick}s ({ticks_per_day_count}/day)  fee {fee:g}%  inflation "
+            f"tick {tick}s ({day}/day)  fee {fee:g}%  inflation "
             f"{inflation * 100:.3f}%/tick  events {ev_chance:g}%/tick"
         )
         lines.append(
@@ -1354,14 +1571,26 @@ class StockMarket(commands.Cog):
         )
         lines.append(
             f"vol re-roll every {VOL_REROLL_TICKS} ticks in [{MIN_VOL:g}, {MAX_VOL:g}] "
-            f"(skew power {VOL_REROLL_POWER:g})"
+            f"(skew power {VOL_REROLL_POWER:g}); damped by float growth "
+            f"(exp {VOL_DAMPING_EXPONENT:g}, floor {MIN_SHARE_VOL_FACTOR:g})"
+        )
+        lines.append(
+            f"supply: issue at {OFFERING_TRIGGER_MULT:g}x issue price "
+            f"(+{OFFERING_SIZE[0] * 100:.0f}-{OFFERING_SIZE[1] * 100:.0f}% float, "
+            f"{OFFERING_DISCOUNT[0] * 100:.0f}-{OFFERING_DISCOUNT[1] * 100:.0f}% discount); "
+            f"buyback at {BUYBACK_TRIGGER_MULT:g}x "
+            f"(-{BUYBACK_SIZE[0] * 100:.0f}-{BUYBACK_SIZE[1] * 100:.0f}% float, never below "
+            f"shares held + 1); cooldown {OFFERING_COOLDOWN_TICKS} ticks"
+        )
+        lines.append(
+            "holdings are only changed by a player's own buy/sell — no event, offering, "
+            "buyback or reset reduces or redeems held shares"
         )
         lines.append(
             f"secret owner: {'ON' if secret_on else 'off'}"
             f" (owner {owner or 'generic'}, exposure {exposure:.0f}/{exposure_cap:.0f}, "
             f"{len(pending)} pending)"
         )
-                         
         lines.append(
             f"bounds: drift {MIN_DRIFT * 100:+.1f}%..{MAX_DRIFT * 100:+.1f}%/tick, "
             f"vol {MIN_VOL}..{MAX_VOL}, step +-{MAX_STEP * 100:.0f}%/tick, "
@@ -1369,7 +1598,8 @@ class StockMarket(commands.Cog):
         )
         lines.append(
             "Med = typical (median) growth/tick after vol drag (drag is compensated, "
-            "so drift = median); E[r] = expected price growth incl. variance term"
+            "so drift = median); E[r] = expected price growth incl. variance term; "
+            "Held = share of the float held by players"
         )
         await ctx.send("```\n" + "\n".join(lines) + "\n```")
 
@@ -1520,6 +1750,8 @@ class StockMarket(commands.Cog):
         about 3% swings per tick). `price` is in credits. `drift` is the median
         per-tick price growth; negative values make a structural loser. Both are
         only starting values — drift is re-drawn daily, volatility every 20 ticks.
+        The opening float is sized so the company starts worth roughly
+        $1,000,000; change it afterwards with `[p]marketset shares`.
         """
         ticker = ticker.upper()
         if price < MIN_PRICE:
@@ -1540,6 +1772,7 @@ class StockMarket(commands.Cog):
             if ticker in stocks:
                 return await ctx.send(f"`{ticker}` is already listed.")
             start = float(price)
+            shares = default_shares(start)
             stocks[ticker] = {
                 "name": name[:32],
                 "price": start,
@@ -1547,13 +1780,17 @@ class StockMarket(commands.Cog):
                 "vol": float(volatility),
                 "drift": float(drift),
                 "role": "manual",
+                "shares_issued": shares,
+                "initial_shares": shares,
+                "issue_price": start,
+                "offering_cooldown": 0,
                 "history": [start],
             }
             await self.config.guild(ctx.guild).stocks.set(stocks)
 
         await ctx.send(
             f"Listed **{ticker} — {name[:32]}** at **{fmt_price(price)}** credits "
-            f"(vol {volatility:g}, drift {drift:+.3%}/tick)."
+            f"({shares:,} shares issued, vol {volatility:g}, drift {drift:+.3%}/tick)."
         )
 
     @marketset.command(name="remove", aliases=["delist"])
@@ -1573,11 +1810,11 @@ class StockMarket(commands.Cog):
                 await self.config.guild(ctx.guild).secret_owner.set(None)
                 await ctx.send(
                     f"Delisted **{ticker}**. It was the designated secret owner, "
-                    f"so the owner designation has been cleared."
+                    f"so the owner designation has been cleared. Holders keep their shares."
                 )
                 return
 
-        await ctx.send(f"Delisted **{ticker}**.")
+        await ctx.send(f"Delisted **{ticker}**. Holders keep their shares.")
 
     @marketset.command(name="reset")
     @commands.guild_only()
@@ -1588,6 +1825,13 @@ class StockMarket(commands.Cog):
             stocks = seed_stocks()
             data = await self.config.guild(ctx.guild).all()
             owner_ticker = data.get("secret_owner")
+            held_map = await self._held_map(ctx.guild)
+            for ticker, s in stocks.items():
+                # Never issue fewer shares than players already hold.
+                floor = held_map.get(ticker, 0) + 1
+                if s["shares_issued"] < floor:
+                    s["shares_issued"] = floor
+                    s["initial_shares"] = floor
             self._assign_daily_roles(
                 stocks,
                 self._resolve_owner(stocks, owner_ticker),
@@ -1597,7 +1841,10 @@ class StockMarket(commands.Cog):
             await self.config.guild(ctx.guild).stocks.set(stocks)
             await self.config.guild(ctx.guild).last_tick.set(int(time.time()))
 
-        await ctx.send("Market reset to the default stocks, today's roles assigned.")
+        await ctx.send(
+            "Market reset to the default stocks, today's roles assigned. "
+            "Holdings are untouched."
+        )
 
     @marketset.command(name="tick")
     @commands.guild_only()

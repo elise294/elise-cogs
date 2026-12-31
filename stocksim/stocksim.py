@@ -24,6 +24,11 @@ MIN_PRICE = 0.01
 # stocks upward.
 MAX_STEP = 0.40
 
+# Bounds that event-driven drift / volatility changes are clamped to, so
+# repeated events can't push a stock to absurd parameters.
+MIN_DRIFT, MAX_DRIFT = -0.01, 0.01
+MIN_VOL, MAX_VOL = 0.005, 0.25
+
 # How much history each stock keeps (for the sparkline / chart command).
 HISTORY_LEN = 60
 
@@ -340,10 +345,6 @@ class StockMarket(commands.Cog):
     is no mean reversion — a stock with positive drift can compound for a long
     time, and one with negative drift can decay toward the floor. Prices are
     clamped to a symmetric +-40% per tick so upside and downside are equal.
-                                                                              
-                                                                              
-                                                                               
-                                                                           
 
     Rare events (crashes, rallies, scandals, natural disasters, and companies
     inventing things they really shouldn't) hit one stock or the whole market;
@@ -359,7 +360,6 @@ class StockMarket(commands.Cog):
     a stock, bailing out a dying company, swallowing a runaway winner whole,
     or skimming a little off everything. When a company is designated, its own
     share price benefits (or pays) for each action. These show up in the event
-                                                                          
     log as "unexplained" until the owner's meddling becomes too visible and a
     whistleblower blows the whole thing open.
     """
@@ -450,9 +450,13 @@ class StockMarket(commands.Cog):
             s["price"] = max(MIN_PRICE, s["price"] * (1.0 + impact))
             if drift_add:
                 # Clamp so repeated events can't push drift to absurd values.
-                s["drift"] = max(-0.01, min(0.01, float(s.get("drift", 0.0)) + drift_add))
+                s["drift"] = max(
+                    MIN_DRIFT, min(MAX_DRIFT, float(s.get("drift", 0.0)) + drift_add)
+                )
             if vol_mult != 1.0:
-                s["vol"] = max(0.005, min(0.25, float(s.get("vol", 0.03)) * vol_mult))
+                s["vol"] = max(
+                    MIN_VOL, min(MAX_VOL, float(s.get("vol", 0.03)) * vol_mult)
+                )
 
         return {
             "time": int(time.time()),
@@ -777,17 +781,6 @@ class StockMarket(commands.Cog):
                 await conf.secret_exposure.set(exposure)
         return stocks
 
-                 
-                                   
-                                                                  
-
-                 
-                                                 
-                                                                   
-                                       
-                    
-                                                   
-
     # ------------------------------------------------------------------ commands
 
     @commands.guild_only()
@@ -1080,8 +1073,10 @@ class StockMarket(commands.Cog):
     async def marketset_drift(self, ctx, ticker: str, drift: float):
         """Set a stock's expected price growth per tick (negative = a loser)."""
         ticker = ticker.upper()
-        if not (-0.02 <= drift <= 0.02):
-            return await ctx.send("Drift must be between -0.02 and 0.02 per tick.")
+        if not (MIN_DRIFT <= drift <= MAX_DRIFT):
+            return await ctx.send(
+                f"Drift must be between {MIN_DRIFT} and {MAX_DRIFT} per tick."
+            )
         async with self._lock:
             stocks = await self._sync(ctx.guild)
             if ticker not in stocks:
@@ -1092,6 +1087,83 @@ class StockMarket(commands.Cog):
         await ctx.send(
             f"**{ticker}** now drifts **{drift * 100:+.3f}%** per tick before inflation.{extra}"
         )
+
+    @marketset.command(name="stocks", aliases=["params", "audit", "overview"])
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_stocks(self, ctx):
+        """Show every stock's hidden simulation parameters and the market settings."""
+        async with self._lock:
+            stocks = await self._sync(ctx.guild)
+            data = await self.config.guild(ctx.guild).all()
+
+        if not stocks:
+            return await ctx.send("The market is empty.")
+
+        inflation = float(data.get("inflation_pct", DEFAULT_INFLATION_PCT)) / 100.0
+        owner = data.get("secret_owner")
+        owner = str(owner).upper() if owner else None
+        tick = max(10, int(data.get("tick_seconds", DEFAULT_TICK_SECONDS)))
+        fee = float(data.get("fee_pct", DEFAULT_FEE_PCT))
+        ev_chance = float(data.get("event_chance", DEFAULT_EVENT_CHANCE))
+        secret_on = bool(data.get("secret_enabled", False))
+        pending = data.get("secret_pending", []) or []
+        exposure = float(data.get("secret_exposure", 0.0))
+        exposure_cap = float(data.get("secret_exposure_cap", 100.0))
+
+        lines = [
+            f"{'Ticker':<6} {'Vol':>6} {'Drift':>9} {'+Infl':>8} {'E[r]':>8} {'Med':>8} {'vsInit':>8}  Flags",
+            "-" * 74,
+        ]
+        for ticker in sorted(stocks):
+            s = stocks[ticker]
+            vol = float(s.get("vol", 0.03))
+            drift = float(s.get("drift", 0.0))
+            expected = drift + inflation                 # E[price] growth / tick
+            median = drift + inflation - 0.5 * vol * vol  # typical path (log drift)
+            initial = self._initial(s)
+            mult = s["price"] / initial if initial > 0 else 0.0
+
+            flags = []
+            if owner and ticker == owner:
+                flags.append("SECRET OWNER")
+            if s["price"] <= MIN_PRICE * 1.001:
+                flags.append("AT FLOOR")
+            if expected < 0:
+                flags.append("loser")
+            if drift >= MAX_DRIFT - 1e-9 or drift <= MIN_DRIFT + 1e-9:
+                flags.append("drift clamped")
+            if vol >= MAX_VOL - 1e-9 or vol <= MIN_VOL + 1e-9:
+                flags.append("vol clamped")
+
+            lines.append(
+                f"{ticker:<6} {vol:>6.3f} {drift * 100:>+8.3f}% {inflation * 100:>+7.3f}% "
+                f"{expected * 100:>+7.3f}% {median * 100:>+7.3f}% {mult:>7.2f}x  "
+                + ", ".join(flags)
+            )
+
+        ticks_per_day = int(86400 / tick)
+        lines.append("")
+        lines.append(
+            f"tick {tick}s ({ticks_per_day}/day)  fee {fee:g}%  inflation "
+            f"{inflation * 100:.3f}%/tick  events {ev_chance:g}%/tick"
+        )
+        sec = (
+            f"secret owner: {'ON' if secret_on else 'off'}"
+            f" (owner {owner or 'generic'}, exposure {exposure:.0f}/{exposure_cap:.0f}, "
+            f"{len(pending)} pending)"
+        )
+        lines.append(sec)
+        lines.append(
+            f"bounds: drift {MIN_DRIFT * 100:+.1f}%..{MAX_DRIFT * 100:+.1f}%/tick, "
+            f"vol {MIN_VOL}..{MAX_VOL}, step +-{MAX_STEP * 100:.0f}%/tick, "
+            f"floor {MIN_PRICE}"
+        )
+        lines.append(
+            "E[r] = expected price growth/tick (drift+inflation); "
+            "Med = typical (median) growth after vol drag"
+        )
+        await ctx.send("```\n" + "\n".join(lines) + "\n```")
 
     @marketset.group(name="secret", invoke_without_command=True)
     @commands.guild_only()
@@ -1242,10 +1314,14 @@ class StockMarket(commands.Cog):
         ticker = ticker.upper()
         if price < MIN_PRICE:
             return await ctx.send(f"Price must be at least {MIN_PRICE:.2f}.")
-        if not (0.001 <= volatility <= 0.5):
-            return await ctx.send("Volatility must be between 0.001 and 0.5.")
-        if not (-0.02 <= drift <= 0.02):
-            return await ctx.send("Drift must be between -0.02 and 0.02 per tick.")
+        if not (MIN_VOL <= volatility <= 0.5):
+            return await ctx.send(
+                f"Volatility must be between {MIN_VOL} and 0.5."
+            )
+        if not (MIN_DRIFT <= drift <= MAX_DRIFT):
+            return await ctx.send(
+                f"Drift must be between {MIN_DRIFT} and {MAX_DRIFT} per tick."
+            )
         if not ticker.isalnum() or len(ticker) > 8:
             return await ctx.send("Ticker must be letters/digits only, up to 8 characters.")
 

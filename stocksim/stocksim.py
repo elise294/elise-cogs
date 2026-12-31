@@ -24,10 +24,11 @@ MIN_PRICE = 0.01
 # stocks upward.
 MAX_STEP = 0.40
 
-# Bounds that event-driven drift / volatility changes are clamped to, so
-# repeated events can't push a stock to absurd parameters.
-MIN_DRIFT, MAX_DRIFT = -0.01, 0.01
-MIN_VOL, MAX_VOL = 0.005, 0.25
+# Bounds that drift / volatility (and event-driven changes to them) are
+# clamped to. These are the hard limits; the daily regime below works in a
+# much narrower band.
+MIN_DRIFT, MAX_DRIFT = -0.02, 0.02
+MIN_VOL, MAX_VOL = 0.0, 0.05
 
 # How much history each stock keeps (for the sparkline / chart command).
 HISTORY_LEN = 60
@@ -49,22 +50,54 @@ DEFAULT_INFLATION_PCT = 0.02
 
 SPARK = "▁▂▃▄▅▆▇█"
 
-# Seeded on first use per guild. Tune freely, or let admins add their own
-# with [p]marketset add. `drift` is the expected per-tick growth rate of the
-# *price* (0.0008 = +0.08% per tick expected). It can be negative, and the
-# defaults deliberately include losers: inflation is a headwind for every
-# stock, and a company whose own trend doesn't outrun it decays over time.
+# Seeded on first use per guild. `drift` here is only a placeholder — the first
+# day's regime assignment overwrites it (see DAILY_* below). Tune freely, or
+# let admins add their own with [p]marketset add.
+                                                                         
+                                                                          
 DEFAULT_STOCKS: Dict[str, dict] = {
-    # Winners: drift comfortably above inflation.
+                                                 
     "ACME": {"name": "Acme Anvils", "price": 120.0, "vol": 0.030, "drift": 0.0008},
     "MOON": {"name": "Lunar Logistics", "price": 310.00, "vol": 0.055, "drift": 0.0012},
-    # Flat-ish: roughly tracks inflation.
+                                         
     "VOLT": {"name": "Voltaic Motors", "price": 88.00, "vol": 0.040, "drift": 0.0002},
-    # Losers: nominal drift below inflation, so they grind downward.
+                                                                    
     "GLTR": {"name": "Glittercorp", "price": 42.50, "vol": 0.045, "drift": -0.0003},
     "POT8": {"name": "Potato Farmers Union", "price": 18.75, "vol": 0.020, "drift": -0.0006},
     "ZPCL": {"name": "Zephyr Cloud", "price": 64.20, "vol": 0.036, "drift": -0.0002},
 }
+
+# ----------------------------------------------------------------------------
+# Daily roles
+# ----------------------------------------------------------------------------
+# Drift is *not* re-rolled every few ticks. Instead, once per day (ticks_per_day
+# ticks — 288 at the default 300 s tick, which lands on UTC midnight), every
+# listed company is handed a role for that day:
+#
+#   winner  — typically rises strongly
+#   loser   — typically falls
+#   neutral — drifts sideways
+#
+# The assignment is a fresh random shuffle each day, so a stock that won
+# yesterday can win again, or flip into a loser — nothing is sticky except the
+# secret owner, which keeps its own drift and is skipped by the shuffle.
+#
+# The numbers below are *median* per-tick growth targets. Volatility drag
+# (vol^2/2 per tick) is added back to the effective drift before the walk, so a
+# "winner" really does go up typically rather than only in expectation — a
+# volatile stock no longer decays just for being volatile. Losers are losers by
+# assignment instead of by accident.
+DAILY_WINNERS = 2
+DAILY_LOSERS = 2
+DAILY_WINNER_DRIFT = (0.0008, 0.0030)    # +0.08% .. +0.30% per tick
+DAILY_LOSER_DRIFT = (-0.0030, -0.0008)   # -0.30% .. -0.08% per tick
+DAILY_NEUTRAL_DRIFT = (-0.0002, 0.0002)
+
+# Volatility is re-rolled every VOL_REROLL_TICKS ticks in [MIN_VOL, MAX_VOL],
+# skewed toward the low end by VOL_REROLL_POWER (vol = MAX_VOL * U^POWER, so
+# larger POWER means calmer stocks on average). The secret owner is exempt.
+VOL_REROLL_TICKS = 20
+VOL_REROLL_POWER = 2.0
 
 # Rare events. "scope": "all" hits every listed stock, "one" hits a random
 # single stock. "impact" is a range for the immediate price multiplier applied
@@ -73,8 +106,11 @@ DEFAULT_STOCKS: Dict[str, dict] = {
 # Optional fields:
 #   "flavor"    list of strings; one is picked and shown as the event detail.
 #               "{name}" is replaced with the company's name.
-#   "drift_add" permanent change to the stock's per-tick drift.
-#   "vol_mult"  permanent multiplier on the stock's volatility.
+#   "drift_add" permanent change to the stock's per-tick drift. Note that the
+#               next day's role assignment replaces it, so this only sticks for
+#               the secret owner (which is exempt from the daily shuffle).
+#   "vol_mult"  permanent multiplier on the stock's volatility (until the next
+#               vol re-roll, or forever for the secret owner).
 #   "weight"    relative likelihood when picking an event (default 1.0).
 #               Good natural events use a lower weight so they stay rare.
 EVENT_TEMPLATES = [
@@ -326,32 +362,46 @@ def seed_stocks() -> Dict[str, dict]:
             "initial": price,
             "vol": float(d["vol"]),
             "drift": float(d["drift"]),
+            "role": "neutral",
             "history": [price],
         }
     return stocks
 
 
+def ticks_per_day(tick_seconds: int) -> int:
+    """How many simulated ticks make up a day."""
+    return max(1, int(round(86400 / max(10, tick_seconds))))
+
+
 class StockMarket(commands.Cog):
     """Simulated stock market paid for with Red's bank currency.
 
-    Each stock follows a geometric random walk. The per-tick log-return is
+    Each stock follows a geometric random walk. `drift` is the intended
+    *median* per-tick growth of the price; volatility drag (vol^2/2) is added
+    back before the walk so a stock with a positive drift typically rises even
+    if it is very jumpy, and a stock with a negative drift typically falls:
 
-        drift + inflation - vol^2 / 2 + vol * N(0, 1)
+        r = drift + inflation + vol * N(0, 1)
 
-    where `drift` is the expected growth rate of the *price* (it may be
-    negative), `inflation` is the market-wide upward tilt, and the -vol^2/2
-    term is the Ito correction: without it a volatile stock's expected price
-    grows from its own variance alone, which silently pumps penny stocks. There
-    is no mean reversion — a stock with positive drift can compound for a long
-    time, and one with negative drift can decay toward the floor. Prices are
-    clamped to a symmetric +-40% per tick so upside and downside are equal.
+    (bounded to a symmetric +-40% per tick). There is no mean reversion — a
+    stock with positive drift can compound for a long time, and one with
+    negative drift can decay toward the floor.
+
+    Drift is not re-rolled every few ticks. Instead, once per day (ticks_per_day
+    ticks — 288 at the default 300 s tick, landing on UTC midnight) every listed
+    company is handed a role: a few winners that typically climb, a few losers
+    that typically slide, and the rest sideways. The assignment is a fresh
+    random shuffle every day, so a stock can win two days running, or flip from
+    winner to loser. The secret owner is exempt and keeps its own drift.
+    Volatility is still re-rolled every 20 ticks, skewed low.
 
     Rare events (crashes, rallies, scandals, natural disasters, and companies
     inventing things they really shouldn't) hit one stock or the whole market;
-    they can also permanently change a company's drift and volatility. Every
-    trade pays a configurable broker fee removed from circulation. Movement is
-    simulated lazily: when anyone looks at the market, any ticks elapsed since
-    the last look are applied in one go, so no background task is needed.
+    they can also change a company's drift and volatility (though the next day's
+    shuffle replaces the drift for non-owner stocks). Every trade pays a
+    configurable broker fee removed from circulation. Movement is simulated
+    lazily: when anyone looks at the market, any ticks elapsed since the last
+    look are applied in one go, so no background task is needed.
 
     Secret owner: optionally, something with very deep pockets quietly owns
     the whole economy — and it can be an actual listed company, designated
@@ -374,6 +424,8 @@ class StockMarket(commands.Cog):
             fee_pct=DEFAULT_FEE_PCT,
             event_chance=DEFAULT_EVENT_CHANCE,
             inflation_pct=DEFAULT_INFLATION_PCT,
+            daily_winners=DAILY_WINNERS,
+            daily_losers=DAILY_LOSERS,
             events=[],
             **SECRET_DEFAULTS,
         )
@@ -420,6 +472,55 @@ class StockMarket(commands.Cog):
             return None
         t = str(owner_ticker).upper()
         return t if t in stocks else None
+
+    @staticmethod
+    def _assign_daily_roles(stocks: Dict[str, dict], protected: Optional[str],
+                           n_winners: int, n_losers: int) -> None:
+        """Hand every non-owner stock a role (winner/loser/neutral) for the day.
+
+        The order is a fresh random shuffle every time, so a stock that was a
+        winner yesterday is just as likely to be one again as any other.
+        """
+        tickers = [t for t in stocks if t != protected]
+        if not tickers:
+            return
+        random.shuffle(tickers)
+        total = len(tickers)
+
+        n_losers = max(0, min(int(n_losers), total))
+        n_winners = max(0, min(int(n_winners), total - n_losers))
+        if total >= 2:
+            # Make sure the day has at least one winner and one loser.
+            if n_winners == 0:
+                n_winners = 1
+                n_losers = min(n_losers, total - 1)
+            if n_losers == 0:
+                n_losers = 1
+                n_winners = max(0, min(n_winners, total - 1))
+
+        for i, ticker in enumerate(tickers):
+            s = stocks[ticker]
+            if i < n_winners:
+                s["drift"] = random.uniform(*DAILY_WINNER_DRIFT)
+                s["role"] = "winner"
+            elif i < n_winners + n_losers:
+                s["drift"] = random.uniform(*DAILY_LOSER_DRIFT)
+                s["role"] = "loser"
+            else:
+                s["drift"] = random.uniform(*DAILY_NEUTRAL_DRIFT)
+                s["role"] = "neutral"
+
+    @staticmethod
+    def _reroll_vol(stocks: Dict[str, dict], protected: Optional[str], tick_no: int) -> None:
+        """Re-roll volatility every VOL_REROLL_TICKS ticks (owner exempt)."""
+        if tick_no % VOL_REROLL_TICKS != 0:
+            return
+        for ticker, s in stocks.items():
+            if ticker == protected:
+                continue
+            # Skewed toward the low end: U^POWER has mean 1/(POWER+1) of MAX_VOL.
+            u = random.random() ** VOL_REROLL_POWER
+            s["vol"] = MIN_VOL + (MAX_VOL - MIN_VOL) * u
 
     # ------------------------------------------------------------------ market
 
@@ -630,8 +731,16 @@ class StockMarket(commands.Cog):
         stocks = data["stocks"]
         now = int(time.time())
 
+        n_winners = int(data.get("daily_winners", DAILY_WINNERS))
+        n_losers = int(data.get("daily_losers", DAILY_LOSERS))
+        owner_ticker = data.get("secret_owner")
+        protected = str(owner_ticker).upper() if owner_ticker else None
+
         if not stocks:
             stocks = seed_stocks()
+            self._assign_daily_roles(
+                stocks, self._resolve_owner(stocks, owner_ticker), n_winners, n_losers
+            )
             await conf.stocks.set(stocks)
             await conf.last_tick.set(now)
             return stocks
@@ -656,7 +765,7 @@ class StockMarket(commands.Cog):
         pending = list(data.get("secret_pending", []))
         cooldowns = dict(data.get("secret_cooldowns", {}))
         index_hist = list(data.get("index_history", []))
-        owner_ticker = data.get("secret_owner")
+                                               
         exposure = float(data.get("secret_exposure", 0.0))
         exposure_add = float(data.get("secret_exposure_add", SECRET_DEFAULTS["secret_exposure_add"]))
         exposure_cap = float(data.get("secret_exposure_cap", SECRET_DEFAULTS["secret_exposure_cap"]))
@@ -674,22 +783,33 @@ class StockMarket(commands.Cog):
         step_lo = math.log(1.0 - MAX_STEP)
         step_hi = math.log(1.0 + MAX_STEP)
 
+        day = ticks_per_day(tick)
         tick_no = last // tick
 
         for _ in range(steps):
             tick_no += 1
+
+            # A new day: reshuffle who is a winner, a loser and who just sits
+            # there. The secret owner is skipped and keeps its own drift.
+            if tick_no % day == 0:
+                self._assign_daily_roles(stocks, protected, n_winners, n_losers)
+
+            # Volatility still wanders on its own clock.
+            self._reroll_vol(stocks, protected, tick_no)
 
             for s in stocks.values():
                 price = float(s["price"])
                 vol = float(s.get("vol", 0.03))
                 drift = float(s.get("drift", 0.0))
 
-                # Geometric random walk with an Ito correction. `drift` is the
-                # expected growth rate of the price, so the -vol^2/2 term is
-                # what stops a high-volatility stock from climbing purely on
-                # its own variance. Inflation is a uniform upward tilt on top;
-                # a stock whose drift does not beat it will still decline.
-                r = drift + inflation - 0.5 * vol * vol + vol * random.gauss(0.0, 1.0)
+                # `drift` is the intended *median* per-tick growth. Volatility
+                # drag subtracts vol^2/2 each tick, so add it back first: the
+                # drag cancels and what is left is
+                #     r = drift + inflation + vol * N(0, 1)
+                # A stock whose compensated drift would be out of bounds
+                # saturates at the hard limit.
+                eff = max(MIN_DRIFT, min(MAX_DRIFT, drift + 0.5 * vol * vol))
+                r = eff + inflation - 0.5 * vol * vol + vol * random.gauss(0.0, 1.0)
 
                 # Clamp the *price* move to +-MAX_STEP, symmetrically. Clamping
                 # in log space would be asymmetric in price terms (+82%/-45%
@@ -1071,7 +1191,7 @@ class StockMarket(commands.Cog):
     @commands.guild_only()
     @checks.admin_or_permissions(manage_guild=True)
     async def marketset_drift(self, ctx, ticker: str, drift: float):
-        """Set a stock's expected price growth per tick (negative = a loser)."""
+        """Set a stock's drift now (the next day's reshuffle replaces it)."""
         ticker = ticker.upper()
         if not (MIN_DRIFT <= drift <= MAX_DRIFT):
             return await ctx.send(
@@ -1082,11 +1202,79 @@ class StockMarket(commands.Cog):
             if ticker not in stocks:
                 return await ctx.send(f"`{ticker}` is not listed.")
             stocks[ticker]["drift"] = float(drift)
+            stocks[ticker]["role"] = "manual"
             await self.config.guild(ctx.guild).stocks.set(stocks)
         extra = "" if drift >= 0 else " This is a structural loser."
         await ctx.send(
-            f"**{ticker}** now drifts **{drift * 100:+.3f}%** per tick before inflation.{extra}"
+            f"**{ticker}** now drifts **{drift * 100:+.3f}%** per tick before inflation.{extra}\n"
+            f"Heads up: drift is re-drawn when the day rolls over, so this only holds "
+            f"until then unless `{ticker}` is the secret owner."
         )
+
+    @marketset.group(name="regime", invoke_without_command=True)
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_regime(self, ctx):
+        """Show today's winner/loser roles and when they reshuffle."""
+        async with self._lock:
+            stocks = await self._sync(ctx.guild)
+            data = await self.config.guild(ctx.guild).all()
+
+        if not stocks:
+            return await ctx.send("The market is empty.")
+
+        tick = max(10, int(data.get("tick_seconds", DEFAULT_TICK_SECONDS)))
+        day = ticks_per_day(tick)
+        tick_no = int(data.get("last_tick", 0)) // tick
+        remaining = day - (tick_no % day)
+        hours = remaining * tick / 3600.0
+
+        buckets = {"winner": [], "loser": [], "neutral": [], "manual": [], "owner": []}
+        owner = str(data.get("secret_owner") or "").upper() or None
+        for ticker in sorted(stocks):
+            if owner and ticker == owner:
+                buckets["owner"].append(ticker)
+            else:
+                buckets.setdefault(stocks[ticker].get("role", "neutral"), []).append(ticker)
+
+        lines = [
+            f"Day length: **{day}** ticks ({day * tick / 3600:.1f}h); "
+            f"reshuffles in **{remaining}** ticks ({hours:.1f}h)",
+            f"Winners today: **{', '.join(buckets['winner']) or '—'}**",
+            f"Losers today: **{', '.join(buckets['loser']) or '—'}**",
+            f"Sideways: **{', '.join(buckets['neutral']) or '—'}**",
+        ]
+        if buckets["manual"]:
+            lines.append(f"Manually set: **{', '.join(buckets['manual'])}**")
+        if buckets["owner"]:
+            lines.append(
+                f"Secret owner (never reshuffled): **{', '.join(buckets['owner'])}**"
+            )
+        lines.append(
+            f"Assigned per day: **{data.get('daily_winners', DAILY_WINNERS)}** winners, "
+            f"**{data.get('daily_losers', DAILY_LOSERS)}** losers, rest sideways."
+        )
+        await ctx.send("\n".join(lines))
+
+    @marketset_regime.command(name="winners")
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_regime_winners(self, ctx, count: int):
+        """How many stocks get the winner role each day."""
+        if not (0 <= count <= 50):
+            return await ctx.send("Count must be between 0 and 50.")
+        await self.config.guild(ctx.guild).daily_winners.set(int(count))
+        await ctx.send(f"Each day **{count}** stocks will be designated winners.")
+
+    @marketset_regime.command(name="losers")
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_regime_losers(self, ctx, count: int):
+        """How many stocks get the loser role each day."""
+        if not (0 <= count <= 50):
+            return await ctx.send("Count must be between 0 and 50.")
+        await self.config.guild(ctx.guild).daily_losers.set(int(count))
+        await ctx.send(f"Each day **{count}** stocks will be designated losers.")
 
     @marketset.command(name="stocks", aliases=["params", "audit", "overview"])
     @commands.guild_only()
@@ -1104,64 +1292,84 @@ class StockMarket(commands.Cog):
         owner = data.get("secret_owner")
         owner = str(owner).upper() if owner else None
         tick = max(10, int(data.get("tick_seconds", DEFAULT_TICK_SECONDS)))
+        day = ticks_per_day(tick)
         fee = float(data.get("fee_pct", DEFAULT_FEE_PCT))
         ev_chance = float(data.get("event_chance", DEFAULT_EVENT_CHANCE))
         secret_on = bool(data.get("secret_enabled", False))
         pending = data.get("secret_pending", []) or []
         exposure = float(data.get("secret_exposure", 0.0))
         exposure_cap = float(data.get("secret_exposure_cap", 100.0))
+        tick_no = int(data.get("last_tick", 0)) // tick
+        remaining = day - (tick_no % day)
 
         lines = [
-            f"{'Ticker':<6} {'Vol':>6} {'Drift':>9} {'+Infl':>8} {'E[r]':>8} {'Med':>8} {'vsInit':>8}  Flags",
-            "-" * 74,
+            f"{'Ticker':<6} {'Vol':>6} {'Drift':>9} {'+Infl':>8} {'Med':>8} {'E[r]':>8} {'vsInit':>8}  Role",
+            "-" * 78,
         ]
         for ticker in sorted(stocks):
             s = stocks[ticker]
             vol = float(s.get("vol", 0.03))
             drift = float(s.get("drift", 0.0))
-            expected = drift + inflation                 # E[price] growth / tick
-            median = drift + inflation - 0.5 * vol * vol  # typical path (log drift)
+            eff = max(MIN_DRIFT, min(MAX_DRIFT, drift + 0.5 * vol * vol))
+            median = drift + inflation                      # typical (median) growth/tick
+            expected = eff + inflation + 0.5 * vol * vol    # E[price] growth/tick
             initial = self._initial(s)
             mult = s["price"] / initial if initial > 0 else 0.0
 
-            flags = []
-            if owner and ticker == owner:
-                flags.append("SECRET OWNER")
+            role = "SECRET OWNER" if (owner and ticker == owner) else str(
+                s.get("role", "neutral")
+            ).upper()
+            flags = [role]
             if s["price"] <= MIN_PRICE * 1.001:
                 flags.append("AT FLOOR")
-            if expected < 0:
-                flags.append("loser")
-            if drift >= MAX_DRIFT - 1e-9 or drift <= MIN_DRIFT + 1e-9:
+            if abs(drift + 0.5 * vol * vol) > MAX_DRIFT:
+                                     
+                                                                      
                 flags.append("drift clamped")
             if vol >= MAX_VOL - 1e-9 or vol <= MIN_VOL + 1e-9:
                 flags.append("vol clamped")
 
             lines.append(
                 f"{ticker:<6} {vol:>6.3f} {drift * 100:>+8.3f}% {inflation * 100:>+7.3f}% "
-                f"{expected * 100:>+7.3f}% {median * 100:>+7.3f}% {mult:>7.2f}x  "
+                f"{median * 100:>+7.3f}% {expected * 100:>+7.3f}% {mult:>7.2f}x  "
                 + ", ".join(flags)
             )
 
-        ticks_per_day = int(86400 / tick)
+        ticks_per_day_count = day
         lines.append("")
         lines.append(
-            f"tick {tick}s ({ticks_per_day}/day)  fee {fee:g}%  inflation "
+            f"tick {tick}s ({ticks_per_day_count}/day)  fee {fee:g}%  inflation "
             f"{inflation * 100:.3f}%/tick  events {ev_chance:g}%/tick"
         )
-        sec = (
+        lines.append(
+            f"day: {data.get('daily_winners', DAILY_WINNERS)} winners / "
+            f"{data.get('daily_losers', DAILY_LOSERS)} losers / rest neutral; "
+            f"reshuffles in {remaining} ticks"
+            + (f"; owner {owner} exempt" if owner else "")
+        )
+        lines.append(
+            f"win drift [{DAILY_WINNER_DRIFT[0] * 100:+.2f}%, {DAILY_WINNER_DRIFT[1] * 100:+.2f}%]/tick  "
+            f"lose drift [{DAILY_LOSER_DRIFT[0] * 100:+.2f}%, {DAILY_LOSER_DRIFT[1] * 100:+.2f}%]/tick  "
+            f"sideways +-{DAILY_NEUTRAL_DRIFT[1] * 100:.2f}%/tick"
+        )
+        lines.append(
+            f"vol re-roll every {VOL_REROLL_TICKS} ticks in [{MIN_VOL:g}, {MAX_VOL:g}] "
+            f"(skew power {VOL_REROLL_POWER:g})"
+        )
+        lines.append(
             f"secret owner: {'ON' if secret_on else 'off'}"
             f" (owner {owner or 'generic'}, exposure {exposure:.0f}/{exposure_cap:.0f}, "
             f"{len(pending)} pending)"
         )
-        lines.append(sec)
+                         
         lines.append(
             f"bounds: drift {MIN_DRIFT * 100:+.1f}%..{MAX_DRIFT * 100:+.1f}%/tick, "
             f"vol {MIN_VOL}..{MAX_VOL}, step +-{MAX_STEP * 100:.0f}%/tick, "
             f"floor {MIN_PRICE}"
         )
         lines.append(
-            "E[r] = expected price growth/tick (drift+inflation); "
-            "Med = typical (median) growth after vol drag"
+            "Med = typical (median) growth/tick after vol drag (drag is compensated, "
+            "so drift = median); E[r] = expected price growth incl. variance term"
         )
         await ctx.send("```\n" + "\n".join(lines) + "\n```")
 
@@ -1211,7 +1419,8 @@ class StockMarket(commands.Cog):
         await self.config.guild(ctx.guild).secret_owner.set(ticker)
         await ctx.send(
             f"**{ticker} — {stocks[ticker]['name']}** has been designated the secret owner "
-            f"of the economy. It will quietly steer events in its own favour."
+            f"of the economy. It will quietly steer events in its own favour, and it is "
+            f"skipped by both the daily winner/loser reshuffle and the volatility re-roll."
         )
 
     @marketset_secret.command(name="enable")
@@ -1308,15 +1517,16 @@ class StockMarket(commands.Cog):
         """List a new stock: `[p]marketset add ACME 120 0.03 0.0005 Acme Anvils`.
 
         `volatility` is the standard deviation of the per-tick return (0.03 =
-        about 3% swings per tick). `price` is in credits. `drift` is the
-        expected per-tick price growth; negative values make a structural loser.
+        about 3% swings per tick). `price` is in credits. `drift` is the median
+        per-tick price growth; negative values make a structural loser. Both are
+        only starting values — drift is re-drawn daily, volatility every 20 ticks.
         """
         ticker = ticker.upper()
         if price < MIN_PRICE:
             return await ctx.send(f"Price must be at least {MIN_PRICE:.2f}.")
-        if not (MIN_VOL <= volatility <= 0.5):
+        if not (MIN_VOL <= volatility <= MAX_VOL):
             return await ctx.send(
-                f"Volatility must be between {MIN_VOL} and 0.5."
+                f"Volatility must be between {MIN_VOL} and {MAX_VOL}."
             )
         if not (MIN_DRIFT <= drift <= MAX_DRIFT):
             return await ctx.send(
@@ -1336,6 +1546,7 @@ class StockMarket(commands.Cog):
                 "initial": start,
                 "vol": float(volatility),
                 "drift": float(drift),
+                "role": "manual",
                 "history": [start],
             }
             await self.config.guild(ctx.guild).stocks.set(stocks)
@@ -1374,10 +1585,19 @@ class StockMarket(commands.Cog):
     async def marketset_reset(self, ctx):
         """Reset the market to the default stock list (holdings are kept)."""
         async with self._lock:
-            await self.config.guild(ctx.guild).stocks.set(seed_stocks())
+            stocks = seed_stocks()
+            data = await self.config.guild(ctx.guild).all()
+            owner_ticker = data.get("secret_owner")
+            self._assign_daily_roles(
+                stocks,
+                self._resolve_owner(stocks, owner_ticker),
+                int(data.get("daily_winners", DAILY_WINNERS)),
+                int(data.get("daily_losers", DAILY_LOSERS)),
+            )
+            await self.config.guild(ctx.guild).stocks.set(stocks)
             await self.config.guild(ctx.guild).last_tick.set(int(time.time()))
 
-        await ctx.send("Market reset to the default stocks.")
+        await ctx.send("Market reset to the default stocks, today's roles assigned.")
 
     @marketset.command(name="tick")
     @commands.guild_only()

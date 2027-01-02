@@ -1,11 +1,16 @@
 import asyncio
+import logging
 import math
 import random
 import time
 from typing import Dict, List, Optional
 
+import discord
+from discord.ext import tasks
 from redbot.core import Config, bank, checks, commands
 from redbot.core.errors import BalanceTooHigh
+
+log = logging.getLogger("red.stocksim")
 
 # Default tick length in seconds (how long one price step represents).
 DEFAULT_TICK_SECONDS = 300
@@ -31,6 +36,18 @@ MIN_DRIFT, MAX_DRIFT = -0.02, 0.02
 MIN_VOL, MAX_VOL = 0.0, 0.05
 
 # ----------------------------------------------------------------------------
+# Background sync
+# ----------------------------------------------------------------------------
+# Movement is simulated lazily (the elapsed ticks are applied the next time
+# anyone looks at the market). That alone would mean no event fires, and no
+# announcement is posted, until someone happens to run a market command. So a
+# background task walks every guild every hour and syncs it: ticks advance,
+# events roll, and anything that happens gets announced to the configured
+# channel even if nobody is trading. It applies the same locked `_sync` the
+# commands use, so there is one code path and no double-counting.
+AUTOSYNC_SECONDS = 3600
+
+# ----------------------------------------------------------------------------
 # Share supply
 # ----------------------------------------------------------------------------
 # Every listed company has a limited number of shares. Players cannot buy more
@@ -43,6 +60,11 @@ MIN_VOL, MAX_VOL = 0.0, 0.05
 # deletes shares someone holds. Existing holders are only diluted (their shares
 # keep the same count but are worth less per share) when the company issues
 # more, and the float is never allowed to shrink below what players hold.
+#
+# The single, deliberate exception is a secret-owner TAKEOVER: if a company has
+# run up 8x or more from its listing price, the owner can swallow it whole,
+# paying every holder out at a premium over the market price before delisting
+# it. Holders are compensated (and can't decline) — nothing is confiscated.
 #
 # Issuance is driven by performance. When the price has run well above the
 # level the company last issued at, it sells new shares into that strength. The
@@ -64,11 +86,21 @@ OFFERING_COOLDOWN_TICKS = 48      # ticks before the company can act again
 VOL_DAMPING_EXPONENT = 0.30       # vol scales as (initial_shares/issued)^exponent
 MIN_SHARE_VOL_FACTOR = 0.35       # never damp volatility below this factor
 
+# Takeover: how much of a premium the secret owner pays holders over the
+# market price when it swallows a runaway company, and how far a company has to
+# have run from its listing price to be a target.
+TAKEOVER_PREMIUM = (0.20, 0.45)   # +20% .. +45% over the last price
+TAKEOVER_TRIGGER_MULT = 8.0       # price >= this x listing price -> target
+
 # How much history each stock keeps (for the sparkline / chart command).
 HISTORY_LEN = 60
 
 # How many recent market events are remembered per guild.
 EVENT_LEN = 15
+
+# How many events a single sync will announce to the configured channel at
+# most (a long offline catch-up can otherwise produce a burst of messages).
+ANNOUNCE_MAX = 5
 
 # Per-tick chance of a rare event, as a percentage (default 1%).
 DEFAULT_EVENT_CHANCE = 1.0
@@ -436,13 +468,14 @@ class StockMarket(commands.Cog):
     Every company has a limited number of shares. Players cannot buy more than
     exist (a buy is refused if the float has nothing left for sale). Existing
     shares are never taken, redeemed or deleted: a player's share count changes
-    only when that player buys or sells. When a company performs well and its
-    price runs well above the level it last issued at, it sells new shares into
-    the strength, which dilutes existing holders — the price per share falls by
-    the dilution factor. After a collapse it buys shares back and retires them,
-    which lifts the price of those that remain (the float is never taken below
-    what players hold, plus one share). A bigger float also dampens the stock's
-    volatility.
+    only when that player buys or sells — with one deliberate exception, a
+    takeover bid (below) that pays holders out in full at a premium. When a
+    company performs well and its price runs well above the level it last
+    issued at, it sells new shares into the strength, which dilutes existing
+    holders — the price per share falls by the dilution factor. After a
+    collapse it buys shares back and retires them, which lifts the price of
+    those that remain (the float is never taken below what players hold, plus
+    one share). A bigger float also dampens the stock's volatility.
 
     Rare events (crashes, rallies, scandals, natural disasters, and companies
     inventing things they really shouldn't) hit one stock or the whole market;
@@ -450,18 +483,24 @@ class StockMarket(commands.Cog):
     shuffle replaces the drift for non-owner stocks). Every trade pays a
     configurable broker fee removed from circulation. Movement is simulated
     lazily: when anyone looks at the market, any ticks elapsed since the last
-    look are applied in one go, so no background task is needed.
+    look are applied in one go, so no background task is *needed* for prices to
+    move. New events can be announced to a designated channel with
+    [p]marketset announce. A background task also walks every guild once an hour
+    and runs the same sync the commands do, so ticks still advance, events roll
+    and announcements get posted while nobody is trading.
 
     Secret owner: optionally, something with very deep pockets quietly owns
     the whole economy — and it can be an actual listed company, designated
     with [p]marketset secret owner ACME. When enabled, a small per-tick chance
     fires one of a set of triggers: propping up a crash, pumping and dumping
     a stock, bailing out a dying company, bidding up a runaway winner, or
-    skimming a little off everything. When a company is designated, its own
+    skimming a little off everything. Takeover swallows a company that has run
+    up 8x or more from its listing price: every holder is bought out at a
+    premium over the market price (credits are paid to their bank) and the
+    company is delisted. When a company is designated as the owner, its own
     share price benefits (or pays) for each action. These show up in the event
     log as "unexplained" until the owner's meddling becomes too visible and a
-    whistleblower blows the whole thing open. No trigger ever touches a
-    player's share count.
+    whistleblower blows the whole thing open.
     """
 
     def __init__(self, bot):
@@ -477,6 +516,8 @@ class StockMarket(commands.Cog):
             daily_winners=DAILY_WINNERS,
             daily_losers=DAILY_LOSERS,
             events=[],
+            announce_channel=None,
+            autosync=True,
             **SECRET_DEFAULTS,
         )
         # holdings: {ticker: {"shares": int, "cost": int}}  (cost = credits paid)
@@ -484,8 +525,34 @@ class StockMarket(commands.Cog):
         # Serialises trades and market updates so concurrent commands can't
         # clobber each other's read-modify-write of the config dicts.
         self._lock = asyncio.Lock()
+        # Background sync: same locked path as the commands, run hourly.
+        self._autosync.start()
 
-    # ------------------------------------------------------------------ helpers
+    async def cog_unload(self):
+        self._autosync.cancel()
+
+    # ------------------------------------------------------------------ background sync
+
+    @tasks.loop(seconds=AUTOSYNC_SECONDS)
+    async def _autosync(self):
+        """Tick every guild's market once an hour, so events fire while idle."""
+        if self.bot.is_closed():
+            return
+        for guild in list(self.bot.guilds):
+            try:
+                data = await self.config.guild(guild).all()
+                if not data.get("stocks"):
+                    continue
+                if not data.get("autosync", True):
+                    continue
+                async with self._lock:
+                    await self._sync(guild)
+            except Exception:  # never let one bad guild kill the loop
+                log.exception("Background market sync failed for guild %s", guild.id)
+
+    @_autosync.before_loop
+    async def _before_autosync(self):
+        await self.bot.wait_until_ready()
 
     @staticmethod
     def _flow(value: float) -> str:
@@ -704,14 +771,68 @@ class StockMarket(commands.Cog):
             "detail": detail,
         }
 
+    async def _takeover(self, guild, stocks, ticker: str) -> dict:
+        """Swallow a runaway company whole: pay every holder out, then delist it.
+
+        Holders receive `buyout_price` per share in credits (no fee) and the
+        stock is removed from the listing. Credits are deposited before the
+        holding is cleared, so a holder is never left without either.
+        """
+        s = stocks[ticker]
+        name = s["name"]
+        premium = random.uniform(*TAKEOVER_PREMIUM)
+        buyout_price = s["price"] * (1.0 + premium)
+
+        holders = 0
+        paid_total = 0
+        member_data = await self.config.all_members(guild)
+        for mid in member_data:
+            member = guild.get_member(mid)
+            if member is None:
+                continue
+            conf = self.config.member(member)
+            holdings = await conf.holdings()
+            h = holdings.get(ticker)
+            if not h or int(h.get("shares", 0)) <= 0:
+                continue
+            shares = int(h["shares"])
+            payout = max(1, int(round(buyout_price * shares)))
+            try:
+                await bank.deposit_credits(member, payout)
+            except BalanceTooHigh:
+                # Their bank is full; leave the position intact rather than
+                # taking the shares without paying for them.
+                continue
+            holdings.pop(ticker, None)
+            await conf.holdings.set(holdings)
+            holders += 1
+            paid_total += payout
+
+        stocks.pop(ticker, None)
+
+        return {
+            "time": int(time.time()),
+            "title": "Takeover completed",
+            "ticker": ticker,
+            "change": premium,
+            "detail": (
+                f"An unknown conglomerate swallows {name} ({ticker}) whole, buying out "
+                f"{holders} holder(s) for {paid_total:,} credits at {buyout_price:,.2f} "
+                f"per share (+{premium * 100:.0f}% over market). {ticker} is delisted."
+            ),
+            "secret": True,
+        }
+
     async def _run_secret_trigger(
         self, guild, stocks, tick_no, pending, cooldowns, cooldown_ticks,
         index_hist, triggers_on, owner, exposure_add,
     ):
         """Try to fire one eligible secret-owner trigger.
 
-        None of these touch player holdings — they only move prices and the
-        owner's own stock. Returns (event_or_None, exposure_added).
+        None of these touch player holdings except a takeover, which buys every
+        holder out at a premium before delisting the company. The rest only
+        move prices and the owner's own stock. Returns (event_or_None,
+        exposure_added).
         """
         names = [
             n for n in SECRET_TRIGGERS
@@ -794,30 +915,14 @@ class StockMarket(commands.Cog):
             elif name == "takeover":
                 runaway = [
                     (t, s) for t, s in stocks.items()
-                    if t != owner and s["price"] >= 8.0 * self._initial(s)
+                    if t != owner and s["price"] >= TAKEOVER_TRIGGER_MULT * self._initial(s)
                 ]
                 if runaway:
-                    ticker, s = max(runaway, key=lambda kv: kv[1]["price"])
-                    premium = random.uniform(0.20, 0.45)
-                    # The conglomerate bids for control and the price jumps.
-                    # The stock stays listed and holders keep every share they
-                    # hold — no forced buyout.
-                    self._apply_impact(stocks, ticker, premium)
+                    ticker, _ = max(runaway, key=lambda kv: kv[1]["price"])
+                    ev = await self._takeover(guild, stocks, ticker)
                     if owner:
                         # A profitable acquisition lifts the owner's own stock.
                         self._apply_impact(stocks, owner, random.uniform(0.10, 0.20))
-                    ev = {
-                        "time": now,
-                        "title": "Hostile takeover bid",
-                        "ticker": ticker,
-                        "change": premium,
-                        "detail": (
-                            f"An unknown conglomerate bids for control of {ticker} at a "
-                            f"{premium * 100:.0f}% premium. The company stays listed and "
-                            f"shareholders keep their shares."
-                        ),
-                        "secret": True,
-                    }
                     added = exposure_add
 
             elif name == "stealth_tax":
@@ -852,6 +957,43 @@ class StockMarket(commands.Cog):
                     held[ticker] = held.get(ticker, 0) + n
         return held
 
+    # ------------------------------------------------------------------ announce
+
+    @staticmethod
+    def _format_announcement(ev: dict) -> str:
+        who = "the whole market" if ev.get("ticker") is None else f"**{ev['ticker']}**"
+        line = f"📢 **Market event:** {ev['title']} hit {who} ({ev['change'] * 100:+.0f}%)"
+        if ev.get("secret"):
+            line += " *(unexplained)*"
+        detail = ev.get("detail")
+        if detail:
+            line += f"\n> {detail}"
+        return line
+
+    async def _announce_events(self, guild, channel_id, events: List[dict]) -> None:
+        """Post newly generated events to the configured announce channel."""
+        if not channel_id or not events:
+            return
+        channel = guild.get_channel(int(channel_id))
+        if channel is None or not hasattr(channel, "send"):
+            return
+
+        chunk = ""
+        for ev in events[-ANNOUNCE_MAX:]:
+            line = self._format_announcement(ev)
+            if len(chunk) + len(line) + 2 > 1900:
+                try:
+                    await channel.send(chunk)
+                except Exception:
+                    return
+                chunk = ""
+            chunk += line + "\n"
+        if chunk:
+            try:
+                await channel.send(chunk)
+            except Exception:
+                pass
+
     async def _sync(self, guild) -> Dict[str, dict]:
         """Advance the simulated market to 'now' and return the stocks dict."""
         conf = self.config.guild(guild)
@@ -874,7 +1016,8 @@ class StockMarket(commands.Cog):
             return stocks
 
         # Shares held by players, used to keep the float honest. Read once per
-        # sync; the simulation never writes to member holdings.
+        # sync; the simulation never writes to member holdings (except a
+        # takeover buyout, which pays holders out and removes their position).
         held_map = await self._held_map(guild)
 
         # Migrate stock entries created before companies had a limited share
@@ -904,6 +1047,7 @@ class StockMarket(commands.Cog):
         inflation = float(data.get("inflation_pct", DEFAULT_INFLATION_PCT)) / 100.0
         events = list(data.get("events", []))
         events_changed = False
+        new_events: List[dict] = []
 
         secret_on = bool(data.get("secret_enabled", False))
         secret_chance = float(data.get("secret_chance", SECRET_DEFAULTS["secret_chance"])) / 100.0
@@ -930,6 +1074,13 @@ class StockMarket(commands.Cog):
 
         day = ticks_per_day(tick)
         tick_no = last // tick
+
+        def record(ev: dict) -> None:
+            nonlocal events_changed
+            if ev:
+                events.append(ev)
+                new_events.append(ev)
+                events_changed = True
 
         for _ in range(steps):
             tick_no += 1
@@ -969,8 +1120,7 @@ class StockMarket(commands.Cog):
             for ticker, s in list(stocks.items()):
                 offering = self._maybe_issue(s, ticker, tick_no, held_map.get(ticker, 0))
                 if offering:
-                    events.append(offering)
-                    events_changed = True
+                    record(offering)
 
             if stocks:
                 index = sum(s["price"] for s in stocks.values()) / len(stocks)
@@ -984,7 +1134,7 @@ class StockMarket(commands.Cog):
                 for p in pending:
                     if int(p["due"]) <= tick_no:
                         self._apply_impact(stocks, p.get("ticker"), float(p["impact"]))
-                        events.append({
+                        record({
                             "time": int(time.time()),
                             "title": p["title"],
                             "ticker": p.get("ticker"),
@@ -992,16 +1142,12 @@ class StockMarket(commands.Cog):
                             "detail": p.get("detail"),
                             "secret": True,
                         })
-                        events_changed = True
                     else:
                         keep.append(p)
                 pending = keep
 
             if event_chance > 0 and random.random() < event_chance:
-                ev = self._apply_event(stocks)
-                if ev:
-                    events.append(ev)
-                    events_changed = True
+                record(self._apply_event(stocks))
 
             # Whistleblower leak: once exposure is at the cap, the secret can
             # spill into public view.
@@ -1010,7 +1156,7 @@ class StockMarket(commands.Cog):
                     leak_impact = -random.uniform(0.15, 0.35)
                     self._apply_impact(stocks, owner, leak_impact)
                     owner_name = stocks[owner]["name"]
-                    events.append({
+                    record({
                         "time": int(time.time()),
                         "title": "Whistleblower exposes secret owner",
                         "ticker": owner,
@@ -1020,7 +1166,6 @@ class StockMarket(commands.Cog):
                             f"secretly owns the entire market. Shares react badly."
                         ),
                     })
-                    events_changed = True
                     exposure = 0.0
                     secret_state_changed = True
 
@@ -1032,8 +1177,7 @@ class StockMarket(commands.Cog):
                         exposure_add,
                     )
                     if ev:
-                        events.append(ev)
-                        events_changed = True
+                        record(ev)
                         if owner:
                             exposure = min(exposure_cap * 3, exposure + added)
                             secret_state_changed = True
@@ -1054,6 +1198,9 @@ class StockMarket(commands.Cog):
             await conf.secret_cooldowns.set(cooldowns)
             if secret_state_changed:
                 await conf.secret_exposure.set(exposure)
+
+        # Post any newly generated events to the configured channel.
+        await self._announce_events(guild, data.get("announce_channel"), new_events)
         return stocks
 
     # ------------------------------------------------------------------ commands
@@ -1373,6 +1520,57 @@ class StockMarket(commands.Cog):
             f"gets that much extra upward drift each step."
         )
 
+    @marketset.command(name="announce", aliases=["channel"])
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_announce(self, ctx, channel: Optional[str] = None):
+        """Set the channel where rare market events are announced.
+
+        Use `[p]marketset announce #market` to enable, or `[p]marketset announce off`
+        to disable.
+        """
+        if channel is None or channel.lower() in ("off", "none", "disable", "disabled", "reset"):
+            await self.config.guild(ctx.guild).announce_channel.set(None)
+            return await ctx.send("Market event announcements disabled.")
+
+        try:
+            ch = await commands.TextChannelConverter().convert(ctx, channel)
+        except commands.BadArgument:
+            return await ctx.send(
+                "Give me a channel mention or ID, or `off` to disable announcements."
+            )
+        if ch.guild != ctx.guild:
+            return await ctx.send("That channel isn't in this server.")
+
+        await self.config.guild(ctx.guild).announce_channel.set(ch.id)
+        await ctx.send(
+            f"Rare market events (incl. offerings, buybacks, takeovers and the secret "
+            f"owner's unexplained moves) will be announced in {ch.mention}."
+        )
+
+    @marketset.command(name="autosync")
+    @commands.guild_only()
+    @checks.admin_or_permissions(manage_guild=True)
+    async def marketset_autosync(self, ctx, state: str = ""):
+        """Toggle the hourly background sync that keeps the market moving while idle.
+
+        `[p]marketset autosync off` pauses it for this server; `on` resumes it.
+        """
+        if not state:
+            current = await self.config.guild(ctx.guild).autosync()
+            return await ctx.send(
+                f"Background sync is **{'on' if current else 'off'}** — when on, this "
+                f"server's market is advanced every {AUTOSYNC_SECONDS // 60} minutes "
+                f"(events fire and get announced even if nobody is trading)."
+            )
+        if state.lower() not in ("on", "off", "true", "false", "yes", "no"):
+            return await ctx.send("Say `on` or `off`.")
+        enabled = state.lower() in ("on", "true", "yes")
+        await self.config.guild(ctx.guild).autosync.set(enabled)
+        await ctx.send(
+            f"Background market sync is now **{'on' if enabled else 'off'}** for this server."
+        )
+
     @marketset.command(name="drift")
     @commands.guild_only()
     @checks.admin_or_permissions(manage_guild=True)
@@ -1518,6 +1716,13 @@ class StockMarket(commands.Cog):
         exposure_cap = float(data.get("secret_exposure_cap", 100.0))
         tick_no = int(data.get("last_tick", 0)) // tick
         remaining = day - (tick_no % day)
+        announce_id = data.get("announce_channel")
+        announce_ch = None
+        if announce_id:
+            announce_ch = ctx.guild.get_channel(int(announce_id))
+        announce_txt = announce_ch.mention if announce_ch else (
+            f"none (id {announce_id} not found)" if announce_id else "off"
+        )
 
         lines = [
             f"{'Ticker':<6} {'Vol':>6} {'Drift':>9} {'+Infl':>8} {'Med':>8} "
@@ -1558,6 +1763,11 @@ class StockMarket(commands.Cog):
             f"tick {tick}s ({day}/day)  fee {fee:g}%  inflation "
             f"{inflation * 100:.3f}%/tick  events {ev_chance:g}%/tick"
         )
+        lines.append(f"announce channel: {announce_txt}")
+        lines.append(
+            f"background sync: {'on' if data.get('autosync', True) else 'off'} "
+            f"(every {AUTOSYNC_SECONDS // 60}m; advances ticks and fires events while idle)"
+        )
         lines.append(
             f"day: {data.get('daily_winners', DAILY_WINNERS)} winners / "
             f"{data.get('daily_losers', DAILY_LOSERS)} losers / rest neutral; "
@@ -1583,8 +1793,13 @@ class StockMarket(commands.Cog):
             f"shares held + 1); cooldown {OFFERING_COOLDOWN_TICKS} ticks"
         )
         lines.append(
-            "holdings are only changed by a player's own buy/sell — no event, offering, "
-            "buyback or reset reduces or redeems held shares"
+            f"takeover: price at {TAKEOVER_TRIGGER_MULT:g}x listing price or more -> owners "
+            f"paid out at +{TAKEOVER_PREMIUM[0] * 100:.0f}-{TAKEOVER_PREMIUM[1] * 100:.0f}% "
+            f"over market, then delisted"
+        )
+        lines.append(
+            "holdings are only changed by a player's own buy/sell — except a takeover, "
+            "which pays every holder out at a premium before delisting"
         )
         lines.append(
             f"secret owner: {'ON' if secret_on else 'off'}"
@@ -1598,8 +1813,7 @@ class StockMarket(commands.Cog):
         )
         lines.append(
             "Med = typical (median) growth/tick after vol drag (drag is compensated, "
-            "so drift = median); E[r] = expected price growth incl. variance term; "
-            "Held = share of the float held by players"
+            "so drift = median); Held = share of the float held by players"
         )
         await ctx.send("```\n" + "\n".join(lines) + "\n```")
 
